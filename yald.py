@@ -27,6 +27,7 @@ import asyncio
 import json
 import os
 import signal
+import statistics
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -41,6 +42,24 @@ from rich.panel import Panel
 from rich.console import Group
 from rich.table import Table
 from rich.text import Text
+
+
+# ---------------------------------------------------------------------------
+# Speed calculation tuning
+# ---------------------------------------------------------------------------
+
+# Rolling window used for median-based outlier rejection.
+SPEED_WINDOW = 20
+# A candidate sample is rejected if it exceeds this multiple of the running
+# median of recent accepted samples (relative glitch filter).
+SPEED_OUTLIER_FACTOR = 5.0
+# Absolute sanity ceiling far above any real token rate; filters division
+# artifacts from near-zero poll intervals without capping fast models.
+SPEED_SANITY_CEILING = 20000.0
+# Exponential moving average factor for display smoothing.
+SPEED_EMA_ALPHA = 0.3
+# Consecutive idle polls required before speed state is cleared.
+IDLE_CLEAR_TICKS = 3
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +105,10 @@ class MetricSnapshot:
     # Prometheus cumulative counters (used for delta-based speed)
     prompt_tokens_total: int = 0
     tokens_predicted_total: int = 0
+    prompt_tokens_cached_total: int = 0
+    n_busy_slots_per_decode: float = 0.0
+    spec_draft_total: int = 0
+    spec_accepted_total: int = 0
     n_tokens_max: int = 0
     n_tokens_predicted: int = 0        # params["n_predict"] — max generation budget for this slot
     # Concurrency
@@ -158,6 +181,8 @@ class MetricsCollector:
 
         # Raw /slots list for per-slot UI
         self._raw_slots: list[dict] = []
+        # Last raw /metrics text for --debug logging
+        self._last_metrics_text: Optional[str] = None
 
         # Persistent "high-water" values so the UI doesn't reset to 0 mid-session
         self._max_prompt_tokens: int = 0
@@ -180,9 +205,20 @@ class MetricsCollector:
         self._last_reasoning_in_content: bool = False
         self._last_prompt_progress: float = 0.0
 
-        # Moving averages to smooth out 500 ms batch-sampling spikes
-        self._prefill_avg: deque[float]   = deque(maxlen=10)
-        self._inference_avg: deque[float] = deque(maxlen=10)
+        # Speed sampling: rolling windows feed a median-based outlier filter,
+        # accepted samples update an EMA used for display.  No hard cap on the
+        # displayed value — fast models (prefill >1000 tok/s) must read true.
+        self._prefill_samples: deque[float]   = deque(maxlen=SPEED_WINDOW)
+        self._inference_samples: deque[float] = deque(maxlen=SPEED_WINDOW)
+        self._prefill_ema: float   = 0.0
+        self._inference_ema: float = 0.0
+        # Last-seen per-slot (n_processed, n_decoded) baselines for delta
+        # computation; rebaselined on counter resets instead of producing
+        # negative deltas that cancel other slots' work.
+        self._slot_baselines: dict[int, tuple[int, int]] = {}
+        # Consecutive idle polls; buffers are cleared only after a sustained
+        # idle period so transient gaps between requests don't reset smoothing.
+        self._idle_ticks: int = 0
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -557,10 +593,15 @@ class MetricsCollector:
                 # Extract just the filename, remove .gguf extension
                 snapshot.model_name = os.path.basename(model_path).replace(".gguf", "")
 
-        # --- /metrics (fallback; Prometheus llama_model_name metric) ----------
-        # Only used when /props didn't provide model_name
-        if not snapshot.model_name and metrics_text is not None:
+        # --- /metrics (always parsed; counters independent of /props) ----------
+        # Previously gated on `not snapshot.model_name`, which meant /props
+        # success silently skipped requests_processing/deferred + totals.
+        # to_metrics() in server-task.cpp emits these as llamacpp:* gauges/counters.
+        if metrics_text is not None:
+            self._last_metrics_text = metrics_text
             self._parse_prometheus(metrics_text, snapshot)
+        else:
+            self._last_metrics_text = None
 
         self._calculate_speeds(snapshot)
         return snapshot
@@ -660,6 +701,22 @@ class MetricsCollector:
                 if snapshot.inference_speed == 0.0:
                     snapshot.inference_speed = value
 
+            elif metric_name in ("llamacpp:prompt_tokens_cached_total",
+                                   "llamacpp_prompt_tokens_cached_total"):
+                snapshot.prompt_tokens_cached_total = int(value)
+
+            elif metric_name in ("llamacpp:n_busy_slots_per_decode",
+                                  "llamacpp_n_busy_slots_per_decode"):
+                snapshot.n_busy_slots_per_decode = value
+
+            elif metric_name in ("llamacpp:spec_decode_num_draft_tokens_total",
+                                  "llamacpp_spec_decode_num_draft_tokens_total"):
+                snapshot.spec_draft_total = int(value)
+
+            elif metric_name in ("llamacpp:spec_decode_num_accepted_tokens_total",
+                                  "llamacpp_spec_decode_num_accepted_tokens_total"):
+                snapshot.spec_accepted_total = int(value)
+
             elif metric_name in ("llamacpp:n_decode_total",
                                  "llamacpp_n_decode_total"):
                 snapshot.n_decode_total = int(value)
@@ -672,8 +729,11 @@ class MetricsCollector:
                                  "llamacpp_requests_deferred"):
                 snapshot.requests_deferred = int(value)
 
-            # Model name from /metrics lama_model_name metric (fallback when /props unavailable)
+            # Model name fallback (only when /props didn't provide one;
+            # no such metric in current server to_metrics(), kept for compat)
             elif metric_name in ("llama_model_name", "llamacpp:llama_model_name"):
+                if snapshot.model_name:
+                    continue
                 # Handle both old format (filename="...") and potential new formats
                 # that might use different label names
                 if 'filename="' in line:
@@ -681,77 +741,108 @@ class MetricsCollector:
                     snapshot.model_name = os.path.basename(raw_path).replace(".gguf", "")
 
     # ------------------------------------------------------------------
-    # Speed calculation (FIXED: Race condition & multi-slot support)
+    # Speed calculation (FIXED: robust sampling, no hard cap)
     # ------------------------------------------------------------------
 
-    def _calculate_speeds(self, current: MetricSnapshot) -> None:
-        """Calculate smoothed speeds from token-counter deltas.
+    def _accept_speed_sample(self, samples: deque, ema_attr: str,
+                             speed: float) -> bool:
+        """Filter a candidate speed sample and update the EMA if accepted.
 
-        FIXED:
-        1. Uses per-slot cumulative counters to avoid race conditions.
-        2. Aggregates deltas across ALL active slots for accurate multi-slot reporting.
-        3. Handles cold-start (first snapshot after restart) gracefully.
+        Rejection rules (in order):
+        1. Non-positive or above the absolute sanity ceiling.
+        2. Above SPEED_OUTLIER_FACTOR × the running median of accepted
+           samples (once the window has data).
+
+        There is deliberately NO low absolute cap: fast models legitimately
+        prefill at >1000 tok/s and must be displayed truthfully.
         """
-        # Determine if ANY slot is active (prefill OR inference)
+        if speed <= 0 or speed > SPEED_SANITY_CEILING:
+            return False
+        if samples:
+            median = statistics.median(samples)
+            if median > 0 and speed > median * SPEED_OUTLIER_FACTOR:
+                return False
+        samples.append(speed)
+
+        prev = getattr(self, ema_attr)
+        updated = speed if prev <= 0.0 else \
+            prev + SPEED_EMA_ALPHA * (speed - prev)
+        setattr(self, ema_attr, updated)
+        return True
+
+    def _calculate_speeds(self, current: MetricSnapshot) -> None:
+        """Calculate smoothed speeds from per-slot token-counter deltas.
+
+        Design notes:
+        - Deltas come from persistent per-slot baselines, so counter resets
+          (new request / server restart) rebaseline instead of emitting
+          negative deltas that cancel other slots' work.
+        - KV-cache tokens are excluded from the prefill numerator: a cache
+          hit is not tokens processed per second this turn.
+        - Each interval's delta is attributed to the phase the slot was in
+          *during* that interval (prefill vs decoding), so late prompt
+          chunks are never miscounted as generation.
+        - Display values are EMAs of outlier-filtered samples; no hard cap.
+        """
         is_active = current.is_prefill or current.is_inference
 
-        # FIX 5: Clear stale deque values when the server is idle so that
-        # leftover samples from the previous generation don't appear in graphs.
+        # Clear stale state only after sustained idleness so transient gaps
+        # between back-to-back requests don't reset smoothing mid-stream.
         if not is_active:
-            self._prefill_avg.clear()
-            self._inference_avg.clear()
-            # Keep whatever the /metrics endpoint reported (may be 0)
+            self._idle_ticks += 1
+            if self._idle_ticks >= IDLE_CLEAR_TICKS:
+                self._prefill_samples.clear()
+                self._inference_samples.clear()
+                self._prefill_ema = 0.0
+                self._inference_ema = 0.0
+                self._slot_baselines.clear()
             return
 
-        if not self._history:
+        self._idle_ticks = 0
+
+        if not current.slots or not self._history:
             return
 
-        prev       = self._history[-1]
-        time_delta = current.timestamp - prev.timestamp
+        time_delta = current.timestamp - self._history[-1].timestamp
+        if time_delta <= 0:
+            return
 
-        if time_delta > 0:
-            # Aggregate deltas across all slots for multi-slot accuracy
-            eval_delta = 0
-            pred_delta = 0
+        eval_delta = 0
+        pred_delta = 0
 
-            for i, slot_data in enumerate(current.slots):
-                if i < len(prev.slots):
-                    prev_slot = prev.slots[i]
-                    # Delta for evaluation tokens (prompt processing)
-                    current_processed = slot_data.n_prompt_tokens_processed + slot_data.n_prompt_tokens_cache
-                    prev_processed = prev_slot.n_prompt_tokens_processed + prev_slot.n_prompt_tokens_cache
-                    eval_delta += (current_processed - prev_processed)
+        for i, slot_data in enumerate(current.slots):
+            seen = (slot_data.n_prompt_tokens_processed, slot_data.n_decoded)
+            baseline = self._slot_baselines.get(i)
 
-                    # Delta for prediction tokens (generation)
-                    current_decoded = slot_data.n_decoded
-                    prev_decoded = prev_slot.n_decoded
-                    pred_delta += (current_decoded - prev_decoded)
+            # First sighting or counter reset: rebaseline, skip this tick.
+            if baseline is None or seen[0] < baseline[0] or seen[1] < baseline[1]:
+                self._slot_baselines[i] = seen
+                continue
 
-            # Apply thresholds to filter out noise
-            if eval_delta > 0:
-                delta_speed = eval_delta / time_delta
-                if delta_speed <= 499:
-                    self._prefill_avg.append(delta_speed)
+            proc_delta = seen[0] - baseline[0]
+            dec_delta = seen[1] - baseline[1]
+            self._slot_baselines[i] = seen
 
-            if pred_delta > 0:
-                delta_speed = pred_delta / time_delta
-                if delta_speed <= 99:
-                    self._inference_avg.append(delta_speed)
+            # Attribute to the phase the slot was in during the interval.
+            if baseline[1] > 0:
+                pred_delta += dec_delta
+            else:
+                eval_delta += proc_delta
 
-        # Override with smoothed moving-average when we have samples
-        if self._prefill_avg:
-            current.prefill_speed = sum(self._prefill_avg) / len(self._prefill_avg)
-        if self._inference_avg:
-            current.inference_speed = sum(self._inference_avg) / len(self._inference_avg)
+        if eval_delta > 0:
+            self._accept_speed_sample(
+                self._prefill_samples, "_prefill_ema", eval_delta / time_delta)
+        if pred_delta > 0:
+            self._accept_speed_sample(
+                self._inference_samples, "_inference_ema",
+                pred_delta / time_delta)
 
-        # Double-check: if the smoothed moving average itself is still above
-        # threshold (e.g., all recent samples were bad), fall back to the
-        # average value rather than using a raw sample that could itself be
-        # anomalous.
-        if self._prefill_avg and current.prefill_speed > 499:
-            current.prefill_speed = sum(self._prefill_avg) / len(self._prefill_avg)
-        if self._inference_avg and current.inference_speed > 99:
-            current.inference_speed = sum(self._inference_avg) / len(self._inference_avg)
+        # EMA drives the display; Prometheus gauges parsed earlier act as
+        # seed only until the first sample lands.
+        if self._prefill_ema > 0.0:
+            current.prefill_speed = self._prefill_ema
+        if self._inference_ema > 0.0:
+            current.inference_speed = self._inference_ema
 
     # ------------------------------------------------------------------
     # State log
@@ -794,6 +885,10 @@ class MetricsCollector:
     def get_raw_slots(self) -> list[dict]:
         """Return the most recent raw /slots list."""
         return list(self._raw_slots)
+
+    def get_last_metrics_text(self) -> Optional[str]:
+        """Return the most recent raw /metrics text (None if unavailable)."""
+        return self._last_metrics_text
 
     def get_slot_kv_high(self) -> dict[int, int]:
         """Return the per-slot KV cache high-watermark dictionary."""
@@ -935,9 +1030,13 @@ def make_metrics_panel(snapshot: MetricSnapshot, _frame: int = 0) -> Panel:
     table.add_row("Tokens Max:",    f"{snapshot.n_prompt_tokens:,}")
     table.add_row("Processed:",        f"{snapshot.n_prompt_tokens_processed:,}")
     table.add_row("Generated:",        f"{snapshot.n_decoded:,}")
-    table.add_row("Prompt Total:", f"{snapshot.prompt_tokens_total:,}")
-    table.add_row("Predict Total:",     f"{snapshot.tokens_predicted_total:,}")
-    table.add_row("Decode Calls:",     f"{snapshot.n_decode_total:,}")
+    table.add_row("Cached Total:", f"{snapshot.prompt_tokens_cached_total:,}")
+    table.add_row("Busy/Decode:",     f"{snapshot.n_busy_slots_per_decode:.2f}")
+    if snapshot.spec_draft_total > 0:
+        _acc = snapshot.spec_accepted_total / snapshot.spec_draft_total * 100
+        table.add_row("Draft Acc:", f"{snapshot.spec_accepted_total:,}/{snapshot.spec_draft_total:,} ({_acc:.1f}%)")
+    else:
+        table.add_row("Draft Acc:", "—")
 
     table.add_row("")
 
@@ -945,11 +1044,7 @@ def make_metrics_panel(snapshot: MetricSnapshot, _frame: int = 0) -> Panel:
     table.add_row("Processing:",   f"{snapshot.requests_processing}")
     table.add_row("Deferred:",     f"{snapshot.requests_deferred}")
 
-    # --- Reasoning (model-specific) --------------------------------------
-    if snapshot.reasoning_format:
-        r_style = "green" if snapshot.reasoning_in_content else "yellow"
-        table.add_row("")
-        table.add_row("Reasoning:", f"[{r_style}]{snapshot.reasoning_format}[/{r_style}]")
+    table.add_row("")
 
     # --- Model identification -------------------------------------------
     if snapshot.model_name:
@@ -1229,7 +1324,7 @@ class YALDApplication:
 
         # Debug: write raw server responses to JSONL file
         if self._debug_fp is not None:
-            self._log_debug(raw_slots, None)
+            self._log_debug(raw_slots, self.collector.get_last_metrics_text())
 
         self.layout["header"].update(
             make_header(connected, self.collector.server_url, error, loading)
