@@ -14,8 +14,9 @@ from yald import (
 )
 
 
-def make_slot(processed=0, cache=0, decoded=0, processing=True) -> SlotData:
+def make_slot(processed=0, cache=0, decoded=0, processing=True, task_id=None) -> SlotData:
     sd = SlotData()
+    sd.id_task = task_id
     sd.is_processing = processing
     sd.n_prompt_tokens_processed = processed
     sd.n_prompt_tokens_cache = cache
@@ -23,8 +24,10 @@ def make_slot(processed=0, cache=0, decoded=0, processing=True) -> SlotData:
     return sd
 
 
-def make_snapshot(ts, slots=(), prefill=False, inference=False) -> MetricSnapshot:
-    snap = MetricSnapshot(timestamp=ts)
+def make_snapshot(ts, slots=(), prefill=False, inference=False, sample_time=0.0) -> MetricSnapshot:
+    snap = MetricSnapshot(timestamp=ts, sample_time=sample_time)
+    snap.spec_draft_available = True
+    snap.spec_accepted_available = True
     snap.slots = list(slots)
     snap.is_prefill = prefill
     snap.is_inference = inference
@@ -53,6 +56,103 @@ class TestPrefillSpeed(unittest.TestCase):
             feed(self.c, snap)
         self.assertGreater(snap.prefill_speed, 1000.0)
         self.assertAlmostEqual(snap.prefill_speed, 1200.0, delta=60.0)
+
+    def test_prometheus_prompt_rate_is_fallback_until_local_measurement(self):
+        ts = 1000.0
+        feed(self.c, make_snapshot(ts, [make_slot(task_id=1)], prefill=True))
+        ts += 0.5
+        local = make_snapshot(ts, [make_slot(processed=600, task_id=1)], prefill=True)
+        feed(self.c, local)
+        self.assertAlmostEqual(local.prefill_speed, 1200.0, delta=0.1)
+
+        ts += 0.5
+        unchanged = make_snapshot(ts, [make_slot(processed=600, task_id=1)], prefill=True)
+        feed(self.c, unchanged)
+        self.assertAlmostEqual(unchanged.prefill_speed, 600.0, delta=0.1)
+
+        ts += 0.5
+        reported = make_snapshot(ts, [make_slot(processed=900, task_id=1)], prefill=True)
+        reported.prefill_speed = 360.0
+        feed(self.c, reported)
+        self.assertAlmostEqual(reported.prefill_speed, 600.0, delta=0.1)
+
+        first = MetricsCollector()
+        first_sample = make_snapshot(
+            1000.0, [make_slot(task_id=1)], prefill=True)
+        first_sample.prefill_speed = 360.0
+        feed(first, first_sample)
+        self.assertEqual(first_sample.prefill_speed, 360.0)
+
+    def test_quantized_prompt_batches_match_console_task_average(self):
+        samples = (
+            (37.70, 13824),
+            (39.03, 14336),
+            (40.36, 14848),
+            (41.72, 15360),
+            (43.06, 15872),
+            (44.36, 16276),
+            (45.85, 16784),
+        )
+        feed(self.c, make_snapshot(0.0, [make_slot(task_id=1)], prefill=True))
+        for sample_time, processed in samples:
+            snap = make_snapshot(
+                sample_time,
+                [make_slot(processed=processed, task_id=1)],
+                prefill=True,
+            )
+            snap.prefill_speed = 950.0
+            feed(self.c, snap)
+        self.assertAlmostEqual(snap.prefill_speed, 366.05, delta=0.1)
+
+    def test_local_fallback_handles_mixed_prefill_and_inference_slots(self):
+        slots = [
+            make_slot(task_id=1),
+            make_slot(decoded=1, task_id=2),
+        ]
+        feed(self.c, make_snapshot(1000.0, slots, inference=True))
+        slots = [
+            make_slot(processed=300, task_id=1),
+            make_slot(decoded=21, task_id=2),
+        ]
+        mixed = make_snapshot(1000.5, slots, inference=True)
+        feed(self.c, mixed)
+        self.assertAlmostEqual(mixed.prefill_speed, 600.0, delta=0.1)
+        self.assertAlmostEqual(mixed.inference_speed, 40.0, delta=0.1)
+
+    def test_local_fallback_uses_monotonic_sample_time(self):
+        first = make_snapshot(
+            1000.0,
+            [make_slot(processed=0, task_id=1)],
+            prefill=True,
+            sample_time=100.0,
+        )
+        feed(self.c, first)
+        second = make_snapshot(
+            2000.0,
+            [make_slot(processed=300, task_id=1)],
+            prefill=True,
+            sample_time=100.5,
+        )
+        feed(self.c, second)
+        self.assertAlmostEqual(second.prefill_speed, 600.0, delta=0.1)
+
+    def test_new_task_resets_local_speed_baseline(self):
+        ts = 1000.0
+        feed(self.c, make_snapshot(ts, [make_slot(task_id=1)], prefill=True))
+        ts += 0.5
+        first = make_snapshot(ts, [make_slot(processed=300, task_id=1)], prefill=True)
+        feed(self.c, first)
+        self.assertAlmostEqual(first.prefill_speed, 600.0, delta=0.1)
+
+        ts += 0.5
+        changed = make_snapshot(ts, [make_slot(processed=600, task_id=2)], prefill=True)
+        feed(self.c, changed)
+        self.assertEqual(changed.prefill_speed, 0.0)
+
+        ts += 0.5
+        second = make_snapshot(ts, [make_slot(processed=900, task_id=2)], prefill=True)
+        feed(self.c, second)
+        self.assertAlmostEqual(second.prefill_speed, 600.0, delta=0.1)
 
     def test_cache_tokens_excluded_from_speed(self):
         """A KV-cache hit must not register as an instantaneous speed spike."""
@@ -88,7 +188,8 @@ class TestPrefillSpeed(unittest.TestCase):
         processed = 7
         ts += 0.5
         feed(self.c, make_snapshot(ts, [make_slot(processed)], prefill=True))
-        self.assertAlmostEqual(self.c._prefill_ema, good, delta=1e-9)
+        self.assertEqual(self.c._prefill_ema, 0.0)
+        self.assertGreater(good, 0.0)
 
         # Next window resumes normal work and must be accepted again.
         ts += 0.5
@@ -113,8 +214,8 @@ class TestPrefillSpeed(unittest.TestCase):
         feed(self.c, make_snapshot(ts, [make_slot(processed)], prefill=True))
         self.assertEqual(self.c._prefill_ema, before)
 
-    def test_multi_slot_aggregation(self):
-        """Two prefilling slots sum their throughput."""
+    def test_multi_slot_prompt_speed_uses_representative_slot(self):
+        """Prompt speed stays comparable to a single-slot console report."""
         ts = 1000.0
         feed(self.c, make_snapshot(
             ts, [make_slot(processed=0), make_slot(processed=0)],
@@ -127,13 +228,13 @@ class TestPrefillSpeed(unittest.TestCase):
                  make_slot(processed=150 * (_ + 1))],
                 prefill=True)
             feed(self.c, snap)
-        self.assertAlmostEqual(snap.prefill_speed, 600.0, delta=30.0)
+        self.assertAlmostEqual(snap.prefill_speed, 300.0, delta=15.0)
 
     def test_phase_attribution_decode_window(self):
         """Deltas from a decoding slot go to inference, never to prefill."""
         ts = 1000.0
         # Slot decoding at 40 tok/s.
-        feed(self.c, make_snapshot(ts, [make_slot(decoded=0)],
+        feed(self.c, make_snapshot(ts, [make_slot(decoded=1)],
                                    inference=True))
         for _ in range(8):
             ts += 0.5
@@ -197,6 +298,8 @@ class TestDraftAcceptance(unittest.TestCase):
                 )
                 self.assertEqual(snapshot.spec_draft_total, 4)
                 self.assertEqual(snapshot.spec_accepted_total, 3)
+                self.assertTrue(snapshot.spec_draft_available)
+                self.assertTrue(snapshot.spec_accepted_available)
 
     def test_draft_acceptance_render(self):
         output = io.StringIO()
@@ -217,6 +320,230 @@ class TestDraftAcceptance(unittest.TestCase):
         console.print(make_metrics_panel(MetricSnapshot(timestamp=1000.0)))
         self.assertIn("Draft Acc:", output.getvalue())
         self.assertIn("—", output.getvalue())
+
+    def test_observed_turn_draft_deltas_replace_lifetime_values(self):
+        startup = make_snapshot(1000.0, [make_slot(task_id=1)])
+        startup.spec_draft_total = 100
+        startup.spec_accepted_total = 60
+        self.c._update_draft_acceptance(startup)
+        self.assertEqual(startup.spec_draft_total, 0)
+        self.assertEqual(startup.spec_accepted_total, 0)
+
+        active = make_snapshot(1000.5, [make_slot(task_id=1)])
+        active.spec_draft_total = 100
+        active.spec_accepted_total = 60
+        self.c._update_draft_acceptance(active)
+        self.assertEqual(active.spec_draft_total, 0)
+
+        not_released = make_snapshot(1000.75, [make_slot(task_id=1)])
+        not_released.spec_draft_total = 120
+        not_released.spec_accepted_total = 80
+        self.c._update_draft_acceptance(not_released)
+        self.assertEqual(not_released.spec_draft_total, 0)
+        self.assertEqual(not_released.spec_accepted_total, 0)
+
+        completed = make_snapshot(1001.0, [make_slot(processing=False, task_id=1)])
+        completed.spec_draft_total = 220
+        completed.spec_accepted_total = 150
+        self.c._update_draft_acceptance(completed)
+        self.assertEqual(completed.spec_draft_total, 120)
+        self.assertEqual(completed.spec_accepted_total, 90)
+
+        idle = make_snapshot(1001.5, [make_slot(processing=False, task_id=1)])
+        idle.spec_draft_total = 220
+        idle.spec_accepted_total = 150
+        self.c._update_draft_acceptance(idle)
+        self.assertEqual(idle.spec_draft_total, 120)
+        self.assertEqual(idle.spec_accepted_total, 90)
+
+        frozen = make_snapshot(1002.0, [make_slot(processing=False, task_id=1)])
+        frozen.spec_draft_total = 220
+        frozen.spec_accepted_total = 150
+        self.c._update_draft_acceptance(frozen)
+        self.assertEqual(frozen.spec_draft_total, 120)
+        self.assertEqual(frozen.spec_accepted_total, 90)
+
+        next_turn = make_snapshot(1002.5, [make_slot(task_id=2)])
+        next_turn.spec_draft_total = 220
+        next_turn.spec_accepted_total = 150
+        self.c._update_draft_acceptance(next_turn)
+        self.assertEqual(next_turn.spec_draft_total, 120)
+        self.assertEqual(next_turn.spec_accepted_total, 90)
+        output = io.StringIO()
+        Console(file=output, width=120).print(make_metrics_panel(next_turn))
+        self.assertIn("90/120", output.getvalue())
+
+        next_completed = make_snapshot(1003.0, [make_slot(processing=False, task_id=2)])
+        next_completed.spec_draft_total = 280
+        next_completed.spec_accepted_total = 200
+        self.c._update_draft_acceptance(next_completed)
+        self.assertEqual(next_completed.spec_draft_total, 60)
+        self.assertEqual(next_completed.spec_accepted_total, 50)
+
+        next_idle = make_snapshot(1003.5, [make_slot(processing=False, task_id=2)])
+        next_idle.spec_draft_total = 280
+        next_idle.spec_accepted_total = 200
+        self.c._update_draft_acceptance(next_idle)
+        self.assertEqual(next_idle.spec_draft_total, 60)
+        self.assertEqual(next_idle.spec_accepted_total, 50)
+
+    def test_draft_completion_is_kept_when_another_slot_stays_active(self):
+        first = make_snapshot(
+            1000.0,
+            [make_slot(task_id=1), make_slot(task_id=2)],
+        )
+        first.spec_draft_total = 100
+        first.spec_accepted_total = 60
+        self.c._update_draft_acceptance(first)
+
+        released = make_snapshot(
+            1000.5,
+            [make_slot(processing=False, task_id=1), make_slot(task_id=2)],
+        )
+        released.spec_draft_total = 100
+        released.spec_accepted_total = 60
+        self.c._update_draft_acceptance(released)
+        self.assertEqual(released.spec_draft_total, 0)
+        self.assertEqual(released.spec_accepted_total, 0)
+
+        settled = make_snapshot(
+            1001.0,
+            [make_slot(processing=False, task_id=1), make_slot(task_id=2)],
+        )
+        settled.spec_draft_total = 150
+        settled.spec_accepted_total = 100
+        self.c._update_draft_acceptance(settled)
+        self.assertEqual(settled.spec_draft_total, 50)
+        self.assertEqual(settled.spec_accepted_total, 40)
+
+    def test_draft_release_is_not_starved_by_task_churn(self):
+        first = make_snapshot(1000.0, [make_slot(task_id=1)])
+        first.spec_draft_total = 100
+        first.spec_accepted_total = 60
+        self.c._update_draft_acceptance(first)
+
+        for sample_time, task_id in (
+            (1000.5, 2),
+            (1001.0, 3),
+            (1001.5, 4),
+        ):
+            snap = make_snapshot(sample_time, [make_slot(task_id=task_id)])
+            snap.spec_draft_total = 100
+            snap.spec_accepted_total = 60
+            self.c._update_draft_acceptance(snap)
+            self.assertEqual(snap.spec_draft_total, 0)
+            self.assertEqual(snap.spec_accepted_total, 0)
+
+        released = make_snapshot(1002.0, [make_slot(task_id=4)])
+        released.spec_draft_total = 150
+        released.spec_accepted_total = 100
+        self.c._update_draft_acceptance(released)
+        self.assertEqual(released.spec_draft_total, 50)
+        self.assertEqual(released.spec_accepted_total, 40)
+
+    def test_partial_draft_metrics_preserve_last_result(self):
+        active = make_snapshot(1000.0, [make_slot(task_id=1)])
+        active.spec_draft_total = 4
+        active.spec_accepted_total = 3
+        self.c._update_draft_acceptance(active)
+
+        released = make_snapshot(1000.5, [make_slot(processing=False, task_id=1)])
+        released.spec_draft_total = 8
+        released.spec_accepted_total = 6
+        self.c._update_draft_acceptance(released)
+        settled = make_snapshot(1001.0, [make_slot(processing=False, task_id=1)])
+        settled.spec_draft_total = 8
+        settled.spec_accepted_total = 6
+        self.c._update_draft_acceptance(settled)
+
+        partial = make_snapshot(1001.5, [make_slot(processing=False, task_id=1)])
+        partial.spec_draft_available = False
+        self.c._update_draft_acceptance(partial)
+        self.assertEqual(partial.spec_draft_total, 4)
+        self.assertEqual(partial.spec_accepted_total, 3)
+
+    def test_draft_counter_reset_clears_observed_turn(self):
+        active = make_snapshot(1000.0, [make_slot(task_id=1)])
+        active.spec_draft_total = 100
+        active.spec_accepted_total = 60
+        self.c._update_draft_acceptance(active)
+
+        reset = make_snapshot(1000.5, [make_slot(processed=10, task_id=1)])
+        reset.spec_draft_total = 0
+        reset.spec_accepted_total = 0
+        self.c._update_draft_acceptance(reset)
+        self.assertEqual(reset.spec_draft_total, 0)
+        self.assertEqual(reset.spec_accepted_total, 0)
+        self.assertTrue(reset.spec_acc_valid)
+
+    def test_invalid_draft_ratio_renders_invalid(self):
+        snapshot = MetricSnapshot(
+            timestamp=1000.0,
+            spec_draft_total=4,
+            spec_accepted_total=5,
+            spec_acc_valid=False,
+        )
+        output = io.StringIO()
+        console = Console(file=output, width=120)
+        console.print(make_metrics_panel(snapshot))
+        self.assertIn("Draft Acc:", output.getvalue())
+        self.assertIn("invalid", output.getvalue())
+
+    def test_non_finite_prometheus_values_are_ignored(self):
+        snapshot = MetricSnapshot(timestamp=1000.0)
+        self.c._parse_prometheus(
+            "llamacpp:spec_decode_num_draft_tokens_total nan\n"
+            "llamacpp:spec_decode_num_accepted_tokens_total inf\n",
+            snapshot,
+        )
+        self.assertEqual(snapshot.spec_draft_total, 0)
+        self.assertEqual(snapshot.spec_accepted_total, 0)
+        self.assertFalse(snapshot.spec_draft_available)
+        self.assertFalse(snapshot.spec_accepted_available)
+
+
+class TestCachedBaseline(unittest.TestCase):
+    def setUp(self):
+        self.c = MetricsCollector()
+
+    def _feed(self, raw, active, timestamp):
+        snap = make_snapshot(
+            timestamp,
+            [make_slot(processing=active, task_id=1 if active else None)],
+            prefill=active,
+        )
+        self.c._parse_prometheus(
+            f"llamacpp:prompt_tokens_cached_total {raw}\n",
+            snap,
+        )
+        self.c._calculate_speeds(snap)
+        self.c._history.append(snap)
+        return snap.prompt_tokens_cached_total
+
+    def test_restart_and_turns_start_at_zero(self):
+        self.assertEqual(self._feed(9000, True, 1000.0), 0)
+        self.assertEqual(self._feed(9200, True, 1000.5), 200)
+
+        for tick in range(IDLE_CLEAR_TICKS):
+            self.assertEqual(self._feed(9200, False, 1001.0 + tick * 0.5), 200)
+
+        self.assertEqual(self._feed(9400, True, 1003.0), 0)
+        self.assertEqual(self._feed(9450, True, 1003.5), 50)
+
+    def test_transient_gap_does_not_reset_turn(self):
+        self.assertEqual(self._feed(9000, True, 1000.0), 0)
+        for tick in range(IDLE_CLEAR_TICKS - 1):
+            self.assertEqual(self._feed(9000, False, 1000.5 + tick * 0.5), 0)
+        self.assertEqual(self._feed(9100, True, 1002.0), 100)
+
+    def test_missing_metric_retains_value_and_counter_reset_restarts(self):
+        self.assertEqual(self._feed(9000, True, 1000.0), 0)
+        self.assertEqual(self._feed(9200, True, 1000.5), 200)
+
+        missing = make_snapshot(1001.0, [make_slot(task_id=1)], prefill=True)
+        self.c._calculate_speeds(missing)
+        self.assertEqual(missing.prompt_tokens_cached_total, 200)
+        self.assertEqual(self._feed(100, True, 1001.5), 0)
 
 
 if __name__ == "__main__":

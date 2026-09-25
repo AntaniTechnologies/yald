@@ -1,5 +1,5 @@
 """
-YALD - Yet Another Llama Dashboard (v1.7.0)
+YALD - Yet Another Llama Dashboard (v1.8.0)
 
 A real-time terminal UI for monitoring llama-server instances.
 
@@ -25,6 +25,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import asyncio
 import json
+import math
 import os
 import signal
 import statistics
@@ -69,6 +70,7 @@ IDLE_CLEAR_TICKS = 3
 @dataclass
 class SlotData:
     """Per-slot data snapshot."""
+    id_task: Optional[int] = None
     n_ctx: int = 0
     is_processing: bool = False
     n_prompt_tokens: int = 0
@@ -88,6 +90,7 @@ class MetricSnapshot:
     """Immutable snapshot of all metrics at a point in time."""
 
     timestamp: float
+    sample_time: float = 0.0
     # Slot / context
     context_tokens: int = 0        # n_prompt_tokens_processed + n_decoded
     slot_capacity: int = 1         # n_ctx for the active slot
@@ -106,9 +109,13 @@ class MetricSnapshot:
     prompt_tokens_total: int = 0
     tokens_predicted_total: int = 0
     prompt_tokens_cached_total: int = 0
+    prompt_tokens_cached_available: bool = False
     n_busy_slots_per_decode: float = 0.0
     spec_draft_total: int = 0
     spec_accepted_total: int = 0
+    spec_draft_available: bool = False
+    spec_accepted_available: bool = False
+    spec_acc_valid: bool = True
     n_tokens_max: int = 0
     n_tokens_predicted: int = 0        # params["n_predict"] — max generation budget for this slot
     # Concurrency
@@ -205,6 +212,13 @@ class MetricsCollector:
         self._last_reasoning_in_content: bool = False
         self._last_prompt_progress: float = 0.0
 
+        self._draft_tasks: Optional[tuple[tuple[int, int], ...]] = None
+        self._draft_baseline: Optional[tuple[int, int]] = None
+        self._last_draft_draft: int = 0
+        self._last_draft_accepted: int = 0
+        self._last_draft_valid: bool = True
+        self._draft_pending: bool = False
+
         # Speed sampling: rolling windows feed a median-based outlier filter,
         # accepted samples update an EMA used for display.  No hard cap on the
         # displayed value — fast models (prefill >1000 tok/s) must read true.
@@ -212,13 +226,15 @@ class MetricsCollector:
         self._inference_samples: deque[float] = deque(maxlen=SPEED_WINDOW)
         self._prefill_ema: float   = 0.0
         self._inference_ema: float = 0.0
-        # Last-seen per-slot (n_processed, n_decoded) baselines for delta
-        # computation; rebaselined on counter resets instead of producing
-        # negative deltas that cancel other slots' work.
-        self._slot_baselines: dict[int, tuple[int, int]] = {}
+        # Last-seen per-slot (n_processed, n_decoded, id_task) baselines for
+        # delta computation; rebaselined on task changes or counter resets.
+        self._slot_baselines: dict[int, tuple[int, int, Optional[int]]] = {}
+        self._prefill_task_starts: dict[int, tuple[int, float]] = {}
         # Consecutive idle polls; buffers are cleared only after a sustained
         # idle period so transient gaps between requests don't reset smoothing.
         self._idle_ticks: int = 0
+        self._cached_baseline: Optional[int] = None
+        self._cached_display: int = 0
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -333,6 +349,7 @@ class MetricsCollector:
             if isinstance(first_token, dict):
                 n_decoded = first_token.get("n_decoded", 0)
 
+        slot_data.id_task = slot.get("id_task")
         slot_data.n_ctx = n_ctx
         slot_data.n_prompt_tokens_processed = n_processed
         slot_data.n_prompt_tokens_cache = n_cache
@@ -517,6 +534,7 @@ class MetricsCollector:
             self._fetch_metrics_text(session),
             self._fetch_props(session),
         )
+        snapshot.sample_time = time.monotonic()
 
         # If /slots failed, propagate the exception (handled in _poll_loop)
         # Otherwise slots_resp is a list
@@ -600,8 +618,10 @@ class MetricsCollector:
         if metrics_text is not None:
             self._last_metrics_text = metrics_text
             self._parse_prometheus(metrics_text, snapshot)
+            self._update_draft_acceptance(snapshot)
         else:
             self._last_metrics_text = None
+            self._set_draft_snapshot(snapshot)
 
         self._calculate_speeds(snapshot)
         return snapshot
@@ -654,6 +674,63 @@ class MetricsCollector:
         except Exception:
             return None
 
+    def _set_draft_snapshot(self, snapshot: MetricSnapshot) -> None:
+        snapshot.spec_draft_total = self._last_draft_draft
+        snapshot.spec_accepted_total = self._last_draft_accepted
+        snapshot.spec_acc_valid = self._last_draft_valid
+
+    def _update_draft_acceptance(self, snapshot: MetricSnapshot) -> None:
+        if not snapshot.spec_draft_available or not snapshot.spec_accepted_available:
+            self._set_draft_snapshot(snapshot)
+            return
+
+        totals = (snapshot.spec_draft_total, snapshot.spec_accepted_total)
+        active = tuple(
+            (i, slot_data.id_task)
+            for i, slot_data in enumerate(snapshot.slots)
+            if slot_data.is_processing and type(slot_data.id_task) is int
+        )
+
+        if self._draft_tasks is None or self._draft_baseline is None:
+            self._draft_tasks = active
+            self._draft_baseline = totals
+            self._draft_pending = False
+            self._set_draft_snapshot(snapshot)
+            return
+
+        if totals[0] < self._draft_baseline[0] or totals[1] < self._draft_baseline[1]:
+            self._draft_tasks = active
+            self._draft_baseline = totals
+            self._draft_pending = False
+            self._last_draft_draft = 0
+            self._last_draft_accepted = 0
+            self._last_draft_valid = True
+            self._set_draft_snapshot(snapshot)
+            return
+
+        if active != self._draft_tasks:
+            had_active = bool(self._draft_tasks)
+            self._draft_tasks = active
+            if totals == self._draft_baseline:
+                if had_active:
+                    self._draft_pending = True
+                else:
+                    self._draft_baseline = totals
+                self._set_draft_snapshot(snapshot)
+                return
+            self._draft_pending = True
+
+        if totals != self._draft_baseline and (self._draft_pending or not active):
+            drafted = totals[0] - self._draft_baseline[0]
+            accepted = totals[1] - self._draft_baseline[1]
+            self._last_draft_draft = drafted
+            self._last_draft_accepted = accepted
+            self._last_draft_valid = accepted <= drafted
+            self._draft_baseline = totals
+            self._draft_pending = False
+
+        self._set_draft_snapshot(snapshot)
+
     # ------------------------------------------------------------------
     # Prometheus parser
     # ------------------------------------------------------------------
@@ -675,6 +752,8 @@ class MetricsCollector:
                 value = float(parts[1])
             except ValueError:
                 continue
+            if not math.isfinite(value) or value < 0:
+                continue
 
             # Cumulative token counters (used for delta-speed in _calculate_speeds)
             if metric_name in ("llamacpp:prompt_tokens_total",
@@ -689,8 +768,7 @@ class MetricsCollector:
                                  "llamacpp_tokens_predicted_total"):
                 snapshot.tokens_predicted_total = int(value)
 
-            # FIX 6: Direct speed metrics as fallback (populated even when the
-            # delta is zero because we haven't seen a new token yet this poll)
+            # Direct speed metrics are fallback rates when positive.
             elif metric_name in ("llamacpp:prompt_tokens_seconds",
                                  "llamacpp_prompt_tokens_seconds"):
                 if snapshot.prefill_speed == 0.0:
@@ -704,6 +782,7 @@ class MetricsCollector:
             elif metric_name in ("llamacpp:prompt_tokens_cached_total",
                                    "llamacpp_prompt_tokens_cached_total"):
                 snapshot.prompt_tokens_cached_total = int(value)
+                snapshot.prompt_tokens_cached_available = True
 
             elif metric_name in ("llamacpp:n_busy_slots_per_decode",
                                   "llamacpp_n_busy_slots_per_decode"):
@@ -712,10 +791,12 @@ class MetricsCollector:
             elif metric_name in ("llamacpp:spec_decode_num_draft_tokens_total",
                                   "llamacpp_spec_decode_num_draft_tokens_total"):
                 snapshot.spec_draft_total = int(value)
+                snapshot.spec_draft_available = True
 
             elif metric_name in ("llamacpp:spec_decode_num_accepted_tokens_total",
                                   "llamacpp_spec_decode_num_accepted_tokens_total"):
                 snapshot.spec_accepted_total = int(value)
+                snapshot.spec_accepted_available = True
 
             elif metric_name in ("llamacpp:n_decode_total",
                                  "llamacpp_n_decode_total"):
@@ -774,17 +855,25 @@ class MetricsCollector:
         """Calculate smoothed speeds from per-slot token-counter deltas.
 
         Design notes:
-        - Deltas come from persistent per-slot baselines, so counter resets
-          (new request / server restart) rebaseline instead of emitting
-          negative deltas that cancel other slots' work.
-        - KV-cache tokens are excluded from the prefill numerator: a cache
-          hit is not tokens processed per second this turn.
-        - Each interval's delta is attributed to the phase the slot was in
-          *during* that interval (prefill vs decoding), so late prompt
-          chunks are never miscounted as generation.
-        - Display values are EMAs of outlier-filtered samples; no hard cap.
+        - Generation uses per-slot counter deltas against persistent baselines.
+        - Prefill uses each task's cumulative processed/elapsed average, so
+          quantized token batches are not divided by a single poll interval.
+        - KV-cache tokens are excluded: a cache hit is not processed work.
+        - Prometheus rates fill the first sample; task averages override them
+          once local task timing is available.
         """
         is_active = current.is_prefill or current.is_inference
+
+        if current.prompt_tokens_cached_available:
+            raw = current.prompt_tokens_cached_total
+            if (
+                self._cached_baseline is None
+                or raw < self._cached_baseline
+                or (is_active and self._idle_ticks >= IDLE_CLEAR_TICKS)
+            ):
+                self._cached_baseline = raw
+            self._cached_display = max(0, raw - self._cached_baseline)
+        current.prompt_tokens_cached_total = self._cached_display
 
         # Clear stale state only after sustained idleness so transient gaps
         # between back-to-back requests don't reset smoothing mid-stream.
@@ -796,52 +885,100 @@ class MetricsCollector:
                 self._prefill_ema = 0.0
                 self._inference_ema = 0.0
                 self._slot_baselines.clear()
+                self._prefill_task_starts.clear()
             return
 
         self._idle_ticks = 0
 
-        if not current.slots or not self._history:
+        if not current.slots:
             return
 
-        time_delta = current.timestamp - self._history[-1].timestamp
-        if time_delta <= 0:
-            return
+        previous = self._history[-1] if self._history else None
+        if previous is None:
+            time_delta = 0.0
+        elif current.sample_time > 0 and previous.sample_time > 0:
+            time_delta = current.sample_time - previous.sample_time
+        else:
+            time_delta = current.timestamp - previous.timestamp
 
-        eval_delta = 0
         pred_delta = 0
+        prefill_candidates: list[float] = []
+        sample_clock = (
+            current.sample_time if current.sample_time > 0 else current.timestamp
+        )
 
         for i, slot_data in enumerate(current.slots):
-            seen = (slot_data.n_prompt_tokens_processed, slot_data.n_decoded)
+            seen = (
+                slot_data.n_prompt_tokens_processed,
+                slot_data.n_decoded,
+                slot_data.id_task,
+            )
             baseline = self._slot_baselines.get(i)
+            reset = baseline is not None and (
+                seen[0] < baseline[0] or seen[1] < baseline[1]
+            )
+            new_task = baseline is not None and seen[2] != baseline[2]
 
-            # First sighting or counter reset: rebaseline, skip this tick.
-            if baseline is None or seen[0] < baseline[0] or seen[1] < baseline[1]:
+            if baseline is None or reset or new_task:
                 self._slot_baselines[i] = seen
+                if slot_data.is_processing and slot_data.n_decoded == 0:
+                    self._prefill_task_starts[i] = (seen[0], sample_clock)
+                else:
+                    self._prefill_task_starts.pop(i, None)
+                if reset or new_task:
+                    if seen[1] > 0:
+                        self._inference_samples.clear()
+                        self._inference_ema = 0.0
+                    else:
+                        self._prefill_samples.clear()
+                        self._prefill_ema = 0.0
                 continue
 
             proc_delta = seen[0] - baseline[0]
             dec_delta = seen[1] - baseline[1]
             self._slot_baselines[i] = seen
 
-            # Attribute to the phase the slot was in during the interval.
             if baseline[1] > 0:
                 pred_delta += dec_delta
-            else:
-                eval_delta += proc_delta
+                self._prefill_task_starts.pop(i, None)
+            elif slot_data.is_processing and slot_data.n_decoded == 0:
+                task_start = self._prefill_task_starts.get(i)
+                if task_start is not None:
+                    elapsed = sample_clock - task_start[1]
+                    processed = seen[0] - task_start[0]
+                    if elapsed > 0 and processed > 0:
+                        prefill_candidates.append(processed / elapsed)
 
-        if eval_delta > 0:
-            self._accept_speed_sample(
-                self._prefill_samples, "_prefill_ema", eval_delta / time_delta)
-        if pred_delta > 0:
+        for i in tuple(self._slot_baselines):
+            if i >= len(current.slots):
+                del self._slot_baselines[i]
+                self._prefill_task_starts.pop(i, None)
+
+        prefill_candidate = max(prefill_candidates) if prefill_candidates else 0.0
+        prefill_sample_accepted = False
+        if prefill_candidate > 0.0:
+            prefill_sample_accepted = self._accept_speed_sample(
+                self._prefill_samples, "_prefill_ema", prefill_candidate)
+        if time_delta > 0 and pred_delta > 0:
             self._accept_speed_sample(
                 self._inference_samples, "_inference_ema",
                 pred_delta / time_delta)
 
-        # EMA drives the display; Prometheus gauges parsed earlier act as
-        # seed only until the first sample lands.
-        if self._prefill_ema > 0.0:
+        prefill_active = any(
+            slot_data.is_processing and slot_data.n_decoded == 0
+            for slot_data in current.slots
+        )
+        inference_active = any(
+            slot_data.is_processing and slot_data.n_decoded > 0
+            for slot_data in current.slots
+        )
+        if prefill_candidates and prefill_active:
+            current.prefill_speed = (
+                prefill_candidate if prefill_sample_accepted else self._prefill_ema
+            )
+        elif current.prefill_speed <= 0.0 and prefill_active and self._prefill_ema > 0.0:
             current.prefill_speed = self._prefill_ema
-        if self._inference_ema > 0.0:
+        if current.inference_speed <= 0.0 and inference_active and self._inference_ema > 0.0:
             current.inference_speed = self._inference_ema
 
     # ------------------------------------------------------------------
@@ -1032,9 +1169,19 @@ def make_metrics_panel(snapshot: MetricSnapshot, _frame: int = 0) -> Panel:
     table.add_row("Generated:",        f"{snapshot.n_decoded:,}")
     table.add_row("Cached Total:", f"{snapshot.prompt_tokens_cached_total:,}")
     table.add_row("Busy/Decode:",     f"{snapshot.n_busy_slots_per_decode:.2f}")
-    if snapshot.spec_draft_total > 0:
+    if not snapshot.spec_acc_valid:
+        table.add_row("Draft Acc:", "invalid")
+    elif snapshot.spec_draft_total > 0:
         _acc = snapshot.spec_accepted_total / snapshot.spec_draft_total * 100
-        table.add_row("Draft Acc:", f"{snapshot.spec_accepted_total:,}/{snapshot.spec_draft_total:,} ({_acc:.1f}%)")
+        # ponytail: color thresholds are a UI heuristic; tune if draft-acc
+        # semantics warrant different bands.
+        if _acc <= 49.9:
+            _acc_style = 'red'
+        elif _acc <= 59.9:
+            _acc_style = 'dark_orange'
+        else:
+            _acc_style = 'green'
+        table.add_row("Draft Acc:", f"[{_acc_style}]{snapshot.spec_accepted_total:,}/{snapshot.spec_draft_total:,} ({_acc:.1f}%)[/{_acc_style}]")
     else:
         table.add_row("Draft Acc:", "—")
 
@@ -1062,7 +1209,7 @@ def make_performance_panel(snapshot: MetricSnapshot,
                             collector: MetricsCollector) -> Panel:
     """Right panel: prompt & generation speeds side by side on one line.
 
-    FIXED: Aggregates speed across ALL active slots for accurate multi-slot reporting.
+    Generation is aggregate; prompt speed represents the fastest active slot.
     """
 
     def _speed_text(value: float, active_style: str, unit_style: str) -> Text:
