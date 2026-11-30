@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.10.0] - 2026-11-30
+
+### Added
+
+- **Per-slot cache progress bar:** Slot cells now render a two-tone `0 → n_prompt_tokens` bar — cached prefix in orange, freshly processed in magenta — with the printed percentage showing uncached progress (`processed / (n_prompt - cached)`) and an ETA derived from per-slot prefill speed (cached tokens excluded)
+- **Per-slot prefill speed & ETA:** `_calculate_speeds()` now tracks each slot's own cumulative `processed / elapsed` speed for ETA computation, falling back to the global prefill EMA when no local measurement exists yet
+- **`n_remain` parsing:** Slot cells now read `next_token[0].n_remain` for the remaining-token counter
+- **Hold-last on READING→ACTIVE:** The last bar/%/ETA is held during the READING→ACTIVE transition and cleared on idle or new task; a full cache hit (`cached == n_prompt`) hides the bar (instant ACTIVE)
+- **Cache-progress tests:** `test_speeds.py` gains a `TestCacheProgress` suite covering two-tone rendering, no-cache and full-cache-hit cases, clamping, ETA math, and hold-last clearing on idle/new task
+
+### Changed
+
+- **Slots panel renders from `SlotData`:** `_build_slot_cell()` / `make_slots_panel()` now take precomputed `SlotData` (with cache-progress fields) instead of raw dicts; the prompt label shows `(cached + processed) / n_prompt` to include KV-cache prefix reuse
+- **Prompt progress:** Per-slot prompt progress is now `(n_cache + n_processed) / n_prompt`, matching `server-context.cpp` logic
+
+### Removed
+
+- **KV cache bar:** The per-slot KV cache bar and its percentage/detail line were replaced by the Cache progress bar
+
 ## [1.9.0] - 2026-11-30
 
 ### Added

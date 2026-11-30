@@ -1,4 +1,4 @@
-YALD (Yet Another Llama Dashboard) v1.9.0 is a real-time terminal UI for monitoring llama-server (https://github.com/ggerganov/llama.cpp) instances.
+YALD (Yet Another Llama Dashboard) v1.10.0 is a real-time terminal UI for monitoring llama-server (https://github.com/ggerganov/llama.cpp) instances.
 
 Copyright 2026 Antani Technologies BV — MIT License
 
@@ -11,7 +11,7 @@ Spins up an async background poller (single `asyncio` loop, no thread/lock) that
 - **Header** — connection status (ONLINE/OFFLINE), server address (stripped of scheme), and timestamp
 - **Metrics (left)** — state badge (IDLE / READING / ACTIVE), context usage bar with colour-coded thresholds (green ≤ 69.9 %, orange 70–85 %, red > 85 %, blinks > 95 %), token counts (max tokens, processed, generated, prompt total, predicted total, decode calls), concurrency stats (processing, deferred), reasoning format, and model name
 - **Performance (right)** — prompt speed and generation speed displayed side-by-side as `X.X tok/s`
-- **Slots (right column)** — 2×2 grid with per-slot quadrants (Slot 0–3), each showing state badge, generation progress `(n/n_predict)`, prompt progress `(processed/total)`, KV cache bar with percentage, and optional remaining-token counter
+- **Slots (right column)** — 2×2 grid with per-slot quadrants (Slot 0–3), each showing state badge, generation progress `(n/n_predict)`, prompt progress `(cached+processed/total)`, **Cache progress bar** (two-tone `0 → n_prompt_tokens`: cached prefix in orange, freshly processed in magenta, printed % = uncached progress `processed/(n_prompt - cached)`, ETA based on per-slot prefill speed), and optional remaining-token counter. The Cache bar **replaces** the former KV cache bar. During READING→ACTIVE transition the last bar/%/ETA is held; cleared on idle or new task. Full cache hit (`cached == n_prompt`) hides the bar (instant ACTIVE).
 - **Footer** — activity log of the last 5 state transitions
 
 ## Key technical details
@@ -25,7 +25,7 @@ Spins up an async background poller (single `asyncio` loop, no thread/lock) that
 - Clears stale speed samples when the server goes idle to prevent old values from lingering in the graph
 - Anomaly filter: prefill speeds > 499 tok/s and inference speeds > 99 tok/s are replaced with the previous value
 - Context safeguard: when `n_prompt` drops to 0 (slot just assigned, task not yet started), YALD falls back through three layers — last-seen effective `n_prompt` → historical maximum → `n_ctx` — saving the *effective* (post-fallback) value so stale zeros are never persisted
-- KV cache occupancy per slot: `(n_cache + n_processed + n_decoded) / n_ctx`
+- Cache progress bar per slot (replaces KV cache bar): two-tone `0 → n_prompt_tokens`; cached `n_prompt_tokens_cache` (orange), processed `n_prompt_tokens_processed` (magenta); printed % = uncached progress `processed/(n_prompt - cached)`; ETA = remaining tokens / per-slot prefill speed (cached excluded). Held on READING→ACTIVE; cleared on idle/new task. Full cache hit (`cached == n_prompt`) hides bar.
 - Prompt progress per slot: `(n_cache + n_processed) / n_prompt` (includes KV-cache prefix reuse, matching `server-context.cpp` logic)
 - High-water marks for context capacity, max token counts, and reasoning format across idle periods
 - Parses both Prometheus exposition format and llama.cpp internal metric naming conventions (`:` vs `_` separators)

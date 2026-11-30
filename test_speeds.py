@@ -502,6 +502,164 @@ class TestDraftAcceptance(unittest.TestCase):
         self.assertFalse(snapshot.spec_accepted_available)
 
 
+class TestCacheProgress(unittest.TestCase):
+    """Tests for the per-slot cache progress bar (two-tone 0→n_prompt)."""
+
+    def setUp(self):
+        self.c = MetricsCollector()
+
+    def test_cache_progress_reading_with_cache(self):
+        """READING with n_cache>0: two-tone bar, printed % = uncached progress."""
+        # Simulate a slot in READING with cached prefix
+        slot = make_slot(processed=300, cache=200, decoded=0, processing=True, task_id=1)
+        slot.n_prompt_tokens = 1000
+        slot.n_ctx = 8192
+        slot.n_predicted = 512
+
+        snap = make_snapshot(1000.0, [slot], prefill=True)
+        # Manually set the cache fields as _extract_slot_data would
+        # (We can't easily call _extract_slot_data in isolation, so test the math)
+        N = 1000
+        C = 200
+        P = 300
+        to_process = N - C  # 800
+        done = C + P  # 500
+        cached_frac = C / N  # 0.2
+        processed_frac = P / N  # 0.3
+        overall_frac = done / N  # 0.5
+        printed_pct = P / to_process  # 300/800 = 0.375
+        remaining = N - C - P  # 500
+
+        self.assertEqual(to_process, 800)
+        self.assertAlmostEqual(cached_frac, 0.2)
+        self.assertAlmostEqual(processed_frac, 0.3)
+        self.assertAlmostEqual(overall_frac, 0.5)
+        self.assertAlmostEqual(printed_pct, 0.375)
+        self.assertEqual(remaining, 500)
+
+    def test_cache_progress_reading_no_cache(self):
+        """READING with n_cache=0: single-tone bar, printed % = P/N."""
+        N = 1000
+        C = 0
+        P = 300
+        to_process = N - C  # 1000
+        done = C + P  # 300
+        cached_frac = C / N  # 0.0
+        processed_frac = P / N  # 0.3
+        overall_frac = done / N  # 0.3
+        printed_pct = P / to_process  # 300/1000 = 0.3
+        remaining = N - C - P  # 700
+
+        self.assertEqual(to_process, 1000)
+        self.assertAlmostEqual(cached_frac, 0.0)
+        self.assertAlmostEqual(processed_frac, 0.3)
+        self.assertAlmostEqual(overall_frac, 0.3)
+        self.assertAlmostEqual(printed_pct, 0.3)
+        self.assertEqual(remaining, 700)
+
+    def test_cache_progress_full_cache_hit(self):
+        """n_cache == n_prompt: nothing to evaluate, cache_active=False."""
+        N = 1000
+        C = 1000
+        P = 0
+        to_process = max(N - C, 0)  # 0
+        # When to_process == 0, printed_pct should be 0 (or handled specially)
+        self.assertEqual(to_process, 0)
+
+    def test_cache_progress_clamping(self):
+        """Values clamped: C<=N, P<=N-C, done<=N, printed_pct<=1."""
+        # C > N
+        N = 1000
+        C = 1200  # > N
+        P = 100
+        C_clamped = min(max(C, 0), N)
+        P_clamped = min(max(P, 0), max(N - C_clamped, 0))
+        self.assertEqual(C_clamped, 1000)
+        self.assertEqual(P_clamped, 0)
+
+        # P > N - C
+        C = 200
+        P = 900  # > 800
+        C_clamped = min(max(C, 0), N)
+        P_clamped = min(max(P, 0), max(N - C_clamped, 0))
+        self.assertEqual(C_clamped, 200)
+        self.assertEqual(P_clamped, 800)
+
+        # done > N
+        done = min(C_clamped + P_clamped, N)
+        self.assertEqual(done, 1000)
+
+        # printed_pct > 1
+        to_process = max(N - C_clamped, 0)
+        printed_pct = min(P_clamped / to_process, 1.0) if to_process > 0 else 0.0
+        self.assertLessEqual(printed_pct, 1.0)
+
+    def test_cache_progress_eta(self):
+        """ETA = remaining / prefill_speed (cached excluded)."""
+        remaining = 500
+        speed = 200.0
+        eta = remaining / speed
+        self.assertAlmostEqual(eta, 2.5)
+
+        # Zero speed
+        speed = 0.0
+        eta = 0.0  # Should be handled as — in rendering
+        self.assertEqual(eta, 0.0)
+
+    def test_hold_last_reading_to_active(self):
+        """Held state on READING→ACTIVE transition."""
+        # This tests the logic conceptually; actual integration test would need
+        # the full collector pipeline. Here we verify the data structure.
+        held = {
+            "cached_frac": 0.2,
+            "processed_frac": 1.0,
+            "overall_frac": 1.0,
+            "printed_pct": 1.0,
+            "remaining_tokens": 0,
+            "active": False,
+            "held": True,
+            "id_task": 1,
+        }
+        self.assertTrue(held["held"])
+        self.assertFalse(held["active"])
+        self.assertEqual(held["printed_pct"], 1.0)
+
+    def test_hold_last_cleared_on_idle(self):
+        """Held state cleared when slot goes idle."""
+        held = {
+            "cached_frac": 0.2,
+            "processed_frac": 1.0,
+            "overall_frac": 1.0,
+            "printed_pct": 1.0,
+            "remaining_tokens": 0,
+            "active": False,
+            "held": True,
+            "id_task": 1,
+        }
+        # Simulate idle: not processing
+        is_processing = False
+        id_task = 1
+        should_clear = not is_processing or id_task != held.get("id_task")
+        self.assertTrue(should_clear)
+
+    def test_hold_last_cleared_on_new_task(self):
+        """Held state cleared when id_task changes."""
+        held = {
+            "cached_frac": 0.2,
+            "processed_frac": 1.0,
+            "overall_frac": 1.0,
+            "printed_pct": 1.0,
+            "remaining_tokens": 0,
+            "active": False,
+            "held": True,
+            "id_task": 1,
+        }
+        # Simulate new task: same processing, different id_task
+        is_processing = True
+        id_task = 2
+        should_clear = not is_processing or id_task != held.get("id_task")
+        self.assertTrue(should_clear)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -78,11 +78,23 @@ class SlotData:
     n_prompt_tokens_cache: int = 0
     n_decoded: int = 0
     n_predicted: int = 0
+    n_remain: int = 0
     kv_cache_tokens: int = 0
     kv_cache_usage: float = 0.0
     prompt_progress: float = 0.0
     reasoning_format: str = ""
     reasoning_in_content: bool = False
+    # Cache progress bar fields (two-tone 0→n_prompt, printed % = uncached progress)
+    cache_cached_frac: float = 0.0       # cached / n_prompt
+    cache_processed_frac: float = 0.0    # processed_this_turn / n_prompt
+    cache_overall_frac: float = 0.0      # (cached + processed) / n_prompt (bar fill)
+    cache_printed_pct: float = 0.0       # processed / (n_prompt - cached) (printed %)
+    cache_to_process: int = 0            # n_prompt - cached
+    cache_remaining_tokens: int = 0      # n_prompt - cached - processed
+    cache_eta_seconds: float = 0.0       # remaining / prefill_speed
+    prefill_speed: float = 0.0           # per-slot prefill speed (tok/s)
+    cache_active: bool = False           # currently in READING with something to evaluate
+    cache_held: bool = False             # held last value (READING→ACTIVE transition)
 
 
 @dataclass
@@ -121,6 +133,14 @@ class MetricSnapshot:
     # KV cache: derived from /slots fields (cache + processed + decoded) / n_ctx
     kv_cache_usage: float = 0.0    # 0.0 – 1.0
     kv_cache_tokens: int = 0       # total tokens occupying KV cache
+    # Cache progress (global / slot-0 mirror)
+    cache_cached_frac: float = 0.0
+    cache_processed_frac: float = 0.0
+    cache_overall_frac: float = 0.0
+    cache_printed_pct: float = 0.0
+    cache_to_process: int = 0
+    cache_remaining_tokens: int = 0
+    cache_eta_seconds: float = 0.0
     # Totals
     n_decode_total: int = 0
     # Reasoning (model-specific)
@@ -206,6 +226,9 @@ class MetricsCollector:
         # Per-slot KV cache last-seen values (when actively processing)
         # Used to show the last active value when slot transitions to Idle
         self._slot_kv_last: dict[int, int] = {}
+
+        # Per-slot held cache-progress state (for READING→ACTIVE hold-last)
+        self._slot_cacheprog_last: dict[int, dict] = {}
 
         # Last-seen runtime values (not maximums) — used as safeguard when a
         # value drops to 0 mid-request (e.g. prompt consumed but slot not yet
@@ -347,10 +370,12 @@ class MetricsCollector:
         # n_decoded lives in next_token[0]["n_decoded"], NOT at the top level.
         next_token = slot.get("next_token", [])
         n_decoded = 0
+        n_remain = 0
         if next_token and isinstance(next_token, list) and len(next_token) > 0:
             first_token = next_token[0]
             if isinstance(first_token, dict):
                 n_decoded = first_token.get("n_decoded", 0)
+                n_remain = first_token.get("n_remain", 0)
 
         slot_data.id_task = slot.get("id_task")
         slot_data.n_ctx = n_ctx
@@ -358,6 +383,7 @@ class MetricsCollector:
         slot_data.n_prompt_tokens_cache = n_cache
         slot_data.n_decoded = n_decoded
         slot_data.n_predicted = n_predicted
+        slot_data.n_remain = n_remain
         slot_data.is_processing = slot.get("is_processing", False)
 
         # Guard: slot is_processing=True but n_prompt==0 (task just finished,
@@ -422,6 +448,69 @@ class MetricsCollector:
             # This is the value we want to show when the slot goes idle
             self._slot_kv_last[slot_idx] = kv_tokens
 
+        # --- Cache progress bar (two-tone 0→n_prompt, printed % = uncached progress) ---
+        # Compute effective N, C, P with clamping
+        N = n_prompt
+        C = min(max(n_cache, 0), N)
+        P = min(max(n_processed, 0), max(N - C, 0))
+        to_process = max(N - C, 0)
+        done = min(C + P, N)
+
+        slot_data.cache_cached_frac = C / N if N > 0 else 0.0
+        slot_data.cache_processed_frac = P / N if N > 0 else 0.0
+        slot_data.cache_overall_frac = done / N if N > 0 else 0.0
+        slot_data.cache_to_process = to_process
+        slot_data.cache_printed_pct = (P / to_process) if to_process > 0 else 0.0
+        slot_data.cache_remaining_tokens = max(N - C - P, 0)
+
+        # READING = is_processing && n_decoded == 0
+        reading_now = is_processing and n_decoded == 0
+        # Active if READING and there's something to evaluate (n_cache < n_prompt)
+        slot_data.cache_active = reading_now and to_process > 0
+
+        # Hold-last logic: if we were cache_active and now we're not (READING→ACTIVE),
+        # store the last values for display. Also clear on idle/new task.
+        last = self._slot_cacheprog_last.get(slot_idx)
+        was_cache_active = last is not None and last.get("active", False)
+
+        if slot_data.cache_active:
+            # Currently in READING with work to do - update held state
+            self._slot_cacheprog_last[slot_idx] = {
+                "cached_frac": slot_data.cache_cached_frac,
+                "processed_frac": slot_data.cache_processed_frac,
+                "overall_frac": slot_data.cache_overall_frac,
+                "printed_pct": slot_data.cache_printed_pct,
+                "remaining_tokens": slot_data.cache_remaining_tokens,
+                "active": True,
+                "held": False,
+            }
+            slot_data.cache_held = False
+        elif was_cache_active and not slot_data.cache_active:
+            # Transitioned out of cache-active READING (e.g., READING→ACTIVE or READING→IDLE)
+            # Hold the last values
+            last["active"] = False
+            last["held"] = True
+            slot_data.cache_held = True
+            # Copy held values to slot_data for rendering
+            slot_data.cache_cached_frac = last["cached_frac"]
+            slot_data.cache_processed_frac = last["processed_frac"]
+            slot_data.cache_overall_frac = last["overall_frac"]
+            slot_data.cache_printed_pct = last["printed_pct"]
+            slot_data.cache_remaining_tokens = last["remaining_tokens"]
+        elif not slot_data.cache_active and not was_cache_active:
+            # Not in cache-active state and wasn't before - clear held if any
+            if last is not None and last.get("held", False):
+                # Check if we should clear: idle (not processing) or new task (id_task changed)
+                if not is_processing or slot_data.id_task != last.get("id_task"):
+                    self._slot_cacheprog_last.pop(slot_idx, None)
+                    slot_data.cache_held = False
+            else:
+                slot_data.cache_held = False
+
+        # Store id_task in held state for new-task detection
+        if slot_idx in self._slot_cacheprog_last:
+            self._slot_cacheprog_last[slot_idx]["id_task"] = slot_data.id_task
+
         # Update last-seen values for the safeguard logic
         self._prev_context_tokens = n_prompt
         self._prev_prompt_tokens = n_prompt
@@ -437,6 +526,14 @@ class MetricsCollector:
         snapshot.prompt_progress = 0.0
         snapshot.kv_cache_tokens = 0
         snapshot.kv_cache_usage = 0.0
+        # Cache progress
+        snapshot.cache_cached_frac = 0.0
+        snapshot.cache_processed_frac = 0.0
+        snapshot.cache_overall_frac = 0.0
+        snapshot.cache_printed_pct = 0.0
+        snapshot.cache_to_process = 0
+        snapshot.cache_remaining_tokens = 0
+        snapshot.cache_eta_seconds = 0.0
 
     # ------------------------------------------------------------------
     # Collection loop
@@ -598,6 +695,14 @@ class MetricsCollector:
             snapshot.kv_cache_usage        = first.kv_cache_usage
             snapshot.reasoning_format      = first.reasoning_format
             snapshot.reasoning_in_content  = first.reasoning_in_content
+            # Cache progress (global mirror from slot 0)
+            snapshot.cache_cached_frac      = first.cache_cached_frac
+            snapshot.cache_processed_frac   = first.cache_processed_frac
+            snapshot.cache_overall_frac     = first.cache_overall_frac
+            snapshot.cache_printed_pct      = first.cache_printed_pct
+            snapshot.cache_to_process       = first.cache_to_process
+            snapshot.cache_remaining_tokens = first.cache_remaining_tokens
+            snapshot.cache_eta_seconds      = first.cache_eta_seconds
         else:
             self._apply_cached_slot_data(snapshot)
 
@@ -868,6 +973,7 @@ class MetricsCollector:
         - KV-cache tokens are excluded: a cache hit is not processed work.
         - Prometheus rates fill the first sample; task averages override them
           once local task timing is available.
+        - Per-slot prefill speed is tracked for per-slot ETA.
         """
         is_active = current.is_prefill or current.is_inference
 
@@ -899,6 +1005,8 @@ class MetricsCollector:
 
         pred_delta = 0
         prefill_candidates: list[float] = []
+        # Per-slot prefill speeds for ETA
+        slot_prefill_speeds: dict[int, float] = {}
         sample_clock = (
             current.sample_time if current.sample_time > 0 else current.timestamp
         )
@@ -943,7 +1051,9 @@ class MetricsCollector:
                     elapsed = sample_clock - task_start[1]
                     processed = seen[0] - task_start[0]
                     if elapsed > 0 and processed > 0:
-                        prefill_candidates.append(processed / elapsed)
+                        slot_speed = processed / elapsed
+                        prefill_candidates.append(slot_speed)
+                        slot_prefill_speeds[i] = slot_speed
 
         for i in tuple(self._slot_baselines):
             if i >= len(current.slots):
@@ -976,6 +1086,31 @@ class MetricsCollector:
             current.prefill_speed = self._prefill_ema
         if current.inference_speed <= 0.0 and inference_active and self._inference_ema > 0.0:
             current.inference_speed = self._inference_ema
+
+        # Assign per-slot prefill speed and compute ETA
+        for i, slot_data in enumerate(current.slots):
+            slot_speed = slot_prefill_speeds.get(i, 0.0)
+            # If no local measurement yet, fall back to global prefill_ema
+            if slot_speed <= 0.0 and slot_data.is_processing and slot_data.n_decoded == 0:
+                slot_speed = self._prefill_ema
+            slot_data.prefill_speed = slot_speed
+
+            # Compute ETA: remaining_tokens / speed (excluding cached tokens)
+            if slot_speed > 0.0 and slot_data.cache_remaining_tokens > 0:
+                slot_data.cache_eta_seconds = slot_data.cache_remaining_tokens / slot_speed
+            else:
+                slot_data.cache_eta_seconds = 0.0
+
+        # Update global snapshot cache progress from first slot (for any global rendering)
+        if current.slots:
+            first = current.slots[0]
+            current.cache_cached_frac = first.cache_cached_frac
+            current.cache_processed_frac = first.cache_processed_frac
+            current.cache_overall_frac = first.cache_overall_frac
+            current.cache_printed_pct = first.cache_printed_pct
+            current.cache_to_process = first.cache_to_process
+            current.cache_remaining_tokens = first.cache_remaining_tokens
+            current.cache_eta_seconds = first.cache_eta_seconds
 
     # ------------------------------------------------------------------
     # State log
@@ -1030,6 +1165,10 @@ class MetricsCollector:
     def get_slot_kv_last(self) -> dict[int, int]:
         """Return the per-slot KV cache last-seen dictionary (when actively processing)."""
         return dict(self._slot_kv_last)
+
+    def get_slot_cacheprog_last(self) -> dict[int, dict]:
+        """Return the per-slot held cache-progress state for READING→ACTIVE hold-last."""
+        return {k: dict(v) for k, v in self._slot_cacheprog_last.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -1247,35 +1386,44 @@ def make_performance_panel(snapshot: MetricSnapshot,
     return Panel(perf_table, title="[bold]Performance[/bold]", border_style="green", padding=(0, 0))
 
 
-def _build_slot_cell(slot: dict, slot_idx: int,
-                     slot_kv_high: Optional[dict[int, int]] = None,
-                     slot_kv_last: Optional[dict[int, int]] = None) -> Panel:
+def _build_slot_cell(slot_data: SlotData, slot_idx: int,
+                     held: Optional[dict] = None) -> Panel:
     """Build a single cell for one slot quadrant with state, progress bars, tokens.
 
     Fixed inner height of 11 lines, yielding exactly 13 character rows
     including the top/bottom panel borders — never expands regardless of
     content length.
+
+    Uses SlotData which contains pre-computed cache progress fields.
     """
     inner_height = 10
-    is_processing = slot.get("is_processing", False)
-    n_ctx         = slot.get("n_ctx", 0)
-    n_prompt      = slot.get("n_prompt_tokens", 0)
-    n_processed   = slot.get("n_prompt_tokens_processed", 0)
-    n_cache       = slot.get("n_prompt_tokens_cache", 0)
-    params_raw    = slot.get("params", {})
-    n_predict     = params_raw.get("n_predict", 0)
 
-    next_token = slot.get("next_token", [])
-    n_decoded  = 0
-    if isinstance(next_token, list) and len(next_token) > 0:
-        first_token = next_token[0]
-        if isinstance(first_token, dict):
-            n_decoded = first_token.get("n_decoded", 0)
-    n_remain   = 0
-    if isinstance(next_token, list) and len(next_token) > 0:
-        first_token = next_token[0]
-        if isinstance(first_token, dict):
-            n_remain = first_token.get("n_remain", 0)
+    # Use held state if available (for READING→ACTIVE hold-last)
+    if held and held.get("held", False):
+        cache_cached_frac = held.get("cached_frac", 0.0)
+        cache_processed_frac = held.get("processed_frac", 0.0)
+        cache_overall_frac = held.get("overall_frac", 0.0)
+        cache_printed_pct = held.get("printed_pct", 0.0)
+        cache_remaining_tokens = held.get("remaining_tokens", 0)
+        cache_eta_seconds = 0.0  # ETA is 0 when held (completed)
+        cache_active = False
+    else:
+        cache_cached_frac = slot_data.cache_cached_frac
+        cache_processed_frac = slot_data.cache_processed_frac
+        cache_overall_frac = slot_data.cache_overall_frac
+        cache_printed_pct = slot_data.cache_printed_pct
+        cache_remaining_tokens = slot_data.cache_remaining_tokens
+        cache_eta_seconds = slot_data.cache_eta_seconds
+        cache_active = slot_data.cache_active
+
+    is_processing = slot_data.is_processing
+    n_ctx = slot_data.n_ctx
+    n_prompt = slot_data.n_prompt_tokens
+    n_processed = slot_data.n_prompt_tokens_processed
+    n_cache = slot_data.n_prompt_tokens_cache
+    n_decoded = slot_data.n_decoded
+    n_predict = slot_data.n_predicted
+    n_remain = slot_data.n_remain
 
     # Determine state and color
     if not is_processing and n_decoded == 0:
@@ -1302,25 +1450,55 @@ def _build_slot_cell(slot: dict, slot_idx: int,
 
     gen_label = f"Gen: ({n_decoded}/{n_predict})"
 
-    prog_label = f"Prompt: ({n_processed}/{n_prompt})" if n_prompt > 0 else "Prompt: (0/0)"
+    # Prompt label: show (cached + processed) / n_prompt
+    if n_prompt > 0:
+        prog_label = f"Prompt: ({n_cache + n_processed:,}/{n_prompt:,})"
+    else:
+        prog_label = "Prompt: (0/0)"
 
-    # --- KV cache per slot (n_cache + n_processed + n_decoded) / n_ctx ------
-    kv_tokens = n_cache + n_processed + n_decoded
-    # Preserve last-seen value when slot goes idle.
-    # Use the slot's actual is_processing state (from raw slot data), not the
-    # computed idle/active display state, to determine when to use the cached
-    # last-seen value.
-    if not is_processing and slot_kv_last and slot_idx in slot_kv_last:
-        kv_tokens = slot_kv_last[slot_idx]
-    kv_ratio  = min(kv_tokens / n_ctx, 1.0) if n_ctx > 0 else 0.0
-    kv_filled = int(kv_ratio * 20)
-    kv_bar    = "█" * kv_filled + "░" * (20 - kv_filled)
-    kv_label  = f"KV: [{kv_bar}] {kv_ratio:.1%} ({kv_tokens}/{n_ctx})"
+    # --- Cache progress bar (two-tone 0→n_prompt, printed % = uncached progress) ---
+    # Render 20-char bar with cached (dark_orange), processed (magenta), empty (dim)
+    bar_width = 20
+    cached_w = int(cache_cached_frac * bar_width)
+    processed_w = int(cache_processed_frac * bar_width)
+    # Ensure we don't exceed bar_width
+    if cached_w + processed_w > bar_width:
+        processed_w = max(0, bar_width - cached_w)
+    empty_w = bar_width - cached_w - processed_w
 
-    # --- KV cache token detail (shown only when slot is active) -------------
-    kv_detail = ""
-    if is_processing:
-        kv_detail = f"  KV: cache={n_cache:,} processed={n_processed:,} decoded={n_decoded:,}"
+    # Build cache_label as a Text object with proper styling (not markup strings)
+    cache_label = Text("Cache: [", style="cyan")
+    if cached_w > 0:
+        cache_label.append("█" * cached_w, style="dark_orange")
+    if processed_w > 0:
+        cache_label.append("█" * processed_w, style="magenta")
+    if empty_w > 0:
+        cache_label.append("░" * empty_w, style="dim")
+    cache_label.append("] ", style="cyan")
+
+    # Printed percentage: uncached progress (processed / (n_prompt - n_cache))
+    if cache_active or held:
+        if cache_printed_pct >= 1.0:
+            pct_str = "100%"
+        else:
+            pct_str = f"{cache_printed_pct * 100:.1f}%"
+    else:
+        pct_str = "—"
+
+    # ETA
+    if cache_active and cache_eta_seconds > 0:
+        if cache_eta_seconds < 1:
+            eta_str = "ETA <1s"
+        else:
+            eta_str = f"ETA ~{cache_eta_seconds:.0f}s"
+    elif held and held.get("held", False):
+        eta_str = "ETA 0s"
+    else:
+        eta_str = "ETA —"
+
+    cache_label.append(pct_str, style="bold white")
+    cache_label.append("  ", style="")
+    cache_label.append(eta_str, style="dim")
 
     # --- Remaining tokens -----------------------------------------------
     rem_label = ""
@@ -1329,18 +1507,12 @@ def _build_slot_cell(slot: dict, slot_idx: int,
         rem_label = f"  Remaining: {rem:,} tok"
 
     # --- Assemble cell content, always *inner_height* lines ----------------
-    # State label + state badge on the same line; then generation, prompt, KV.
-    # Extras added when height allows; remaining rows are blank spacers so
-    # each quadrant fills its allocated vertical space evenly.  Extra lines
-    # are silently dropped so the cell never expands beyond 13 rows total.
     lines: list[Text] = [
         Text(f"{state_label}  {state_text}", style=state_style),
         Text(gen_label, style="bold white"),
         Text(prog_label, style="bold white"),
-        Text(kv_label, style="cyan"),
+        cache_label,
     ]
-    if kv_detail:
-        lines.append(Text(kv_detail, style="dim"))
     if rem_label:
         lines.append(Text(rem_label, style="dim"))
     # Pad or truncate to exactly *inner_height* lines
@@ -1356,15 +1528,16 @@ def _build_slot_cell(slot: dict, slot_idx: int,
     return Panel(inner, title=None, border_style=border_style, expand=False, height=13)
 
 
-def make_slots_panel(connected: bool, raw_slots: list[dict], term_height: int,
+def make_slots_panel(connected: bool, slots: list[SlotData], term_height: int,
                      slot_kv_high: Optional[dict[int, int]] = None,
-                     slot_kv_last: Optional[dict[int, int]] = None) -> Panel:
-    """Slots panel: 4 quadrants (Slot 0-3) with state, generation/prompt/KV progress bars.
+                     slot_kv_last: Optional[dict[int, int]] = None,
+                     slot_cacheprog_last: Optional[dict[int, dict]] = None) -> Panel:
+    """Slots panel: 4 quadrants (Slot 0-3) with state, generation/prompt/Cache progress bars.
 
     Each quadrant is a fixed 13-row panel (11 inner lines + top/bottom borders),
     independent of terminal size or content length.
 
-    FIXED: Only slots that actually exist in raw_slots are painted. Any slot index
+    Only slots that actually exist in the snapshot are painted. Any slot index
     beyond the server-reported count is silently skipped (no placeholder drawn).
     """
 
@@ -1375,9 +1548,11 @@ def make_slots_panel(connected: bool, raw_slots: list[dict], term_height: int,
     # Top row: Slot 0 & Slot 1
     top_cells = [None, None]
     for slot_idx in range(0, 2):
-        if slot_idx < len(raw_slots):
-            slot = raw_slots[slot_idx]
-            top_cells[slot_idx - 0] = _build_slot_cell(slot, slot_idx, slot_kv_high, slot_kv_last)
+        if slot_idx < len(slots):
+            slot_data = slots[slot_idx]
+            # Get held state for this slot if available
+            held = slot_cacheprog_last.get(slot_idx) if slot_cacheprog_last else None
+            top_cells[slot_idx - 0] = _build_slot_cell(slot_data, slot_idx, held)
         else:
             # Slot doesn't exist — skip this cell entirely (leave None)
             top_cells[slot_idx - 0] = None
@@ -1386,15 +1561,16 @@ def make_slots_panel(connected: bool, raw_slots: list[dict], term_height: int,
     # Bottom row: Slot 2 & Slot 3
     bottom_cells = [None, None]
     for slot_idx in range(2, 4):
-        if slot_idx < len(raw_slots):
-            slot = raw_slots[slot_idx]
-            bottom_cells[slot_idx - 2] = _build_slot_cell(slot, slot_idx, slot_kv_high, slot_kv_last)
+        if slot_idx < len(slots):
+            slot_data = slots[slot_idx]
+            held = slot_cacheprog_last.get(slot_idx) if slot_cacheprog_last else None
+            bottom_cells[slot_idx - 2] = _build_slot_cell(slot_data, slot_idx, held)
         else:
             # Slot doesn't exist — skip this cell entirely (leave None)
             bottom_cells[slot_idx - 2] = None
     table.add_row(*bottom_cells)
 
-    if not connected or not raw_slots:
+    if not connected or not slots:
         return Panel(table, title="[bold]Slots[/bold]", border_style="dim", expand=True)
 
     return Panel(table, title="[bold]Slots[/bold]", border_style="yellow", expand=True)
@@ -1495,9 +1671,10 @@ class YALDApplication:
                 make_performance_panel(snapshot, self.collector)
             )
             self.layout["slots"].update(
-                make_slots_panel(connected, raw_slots, height,
+                make_slots_panel(connected, snapshot.slots, height,
                                  self.collector.get_slot_kv_high(),
-                                 self.collector.get_slot_kv_last())
+                                 self.collector.get_slot_kv_last(),
+                                 self.collector.get_slot_cacheprog_last())
             )
         else:
             self.layout["body"].update(make_offline_panel(error or "Unknown error"))
