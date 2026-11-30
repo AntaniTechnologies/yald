@@ -40,7 +40,7 @@
 ## Dashboard Panels
 
 1. **Header** — Connection status (ONLINE/OFFLINE), server address (scheme stripped), timestamp
-2. **Metrics (left)** — State badge (IDLE/PREFILL/ACTIVE), context usage bar (color-coded: green ≤69.9%, orange 70–85%, red >85%, blinks >95%), token counts, concurrency, reasoning format, model name
+2. **Metrics (left)** — State badge (IDLE/READING/ACTIVE), context usage bar (color-coded: green ≤69.9%, orange 70–85%, red >85%, blinks >95%), token counts, concurrency, reasoning format, model name
 3. **Performance (right)** — Prompt speed & generation speed side-by-side as `X.X tok/s`
 4. **Slots (right column)** — 2×2 grid (Slot 0–3), each showing state badge, generation progress `(n/n_predict)`, prompt progress `(processed/total)`, KV cache bar + %, optional remaining tokens
 5. **Footer** — Activity log of last 5 state transitions
@@ -49,7 +49,7 @@
 
 ### State Detection (from `/slots`)
 - `is_processing=False` → **IDLE**
-- `is_processing=True, n_decoded=0` → **PREFILL** (evaluating prompt)
+- `is_processing=True, n_decoded=0` → **READING** (evaluating prompt)
 - `is_processing=True, n_decoded>0` → **ACTIVE/INFERENCE** (generating tokens)
 - ⚠️ `slot["state"]` integer **does NOT exist** in `/slots` JSON
 

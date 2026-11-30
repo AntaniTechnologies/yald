@@ -310,7 +310,7 @@ class TestDraftAcceptance(unittest.TestCase):
             spec_accepted_total=3,
         )))
         rendered = output.getvalue()
-        self.assertIn("Draft Acc:", rendered)
+        self.assertIn("Draft Acceptance:", rendered)
         self.assertIn("3/4", rendered)
         self.assertIn("75.0%", rendered)
 
@@ -318,7 +318,7 @@ class TestDraftAcceptance(unittest.TestCase):
         output = io.StringIO()
         console = Console(file=output, width=120)
         console.print(make_metrics_panel(MetricSnapshot(timestamp=1000.0)))
-        self.assertIn("Draft Acc:", output.getvalue())
+        self.assertIn("Draft Acceptance:", output.getvalue())
         self.assertIn("—", output.getvalue())
 
     def test_observed_turn_draft_deltas_replace_lifetime_values(self):
@@ -486,7 +486,7 @@ class TestDraftAcceptance(unittest.TestCase):
         output = io.StringIO()
         console = Console(file=output, width=120)
         console.print(make_metrics_panel(snapshot))
-        self.assertIn("Draft Acc:", output.getvalue())
+        self.assertIn("Draft Acceptance:", output.getvalue())
         self.assertIn("invalid", output.getvalue())
 
     def test_non_finite_prometheus_values_are_ignored(self):
@@ -501,49 +501,6 @@ class TestDraftAcceptance(unittest.TestCase):
         self.assertFalse(snapshot.spec_draft_available)
         self.assertFalse(snapshot.spec_accepted_available)
 
-
-class TestCachedBaseline(unittest.TestCase):
-    def setUp(self):
-        self.c = MetricsCollector()
-
-    def _feed(self, raw, active, timestamp):
-        snap = make_snapshot(
-            timestamp,
-            [make_slot(processing=active, task_id=1 if active else None)],
-            prefill=active,
-        )
-        self.c._parse_prometheus(
-            f"llamacpp:prompt_tokens_cached_total {raw}\n",
-            snap,
-        )
-        self.c._calculate_speeds(snap)
-        self.c._history.append(snap)
-        return snap.prompt_tokens_cached_total
-
-    def test_restart_and_turns_start_at_zero(self):
-        self.assertEqual(self._feed(9000, True, 1000.0), 0)
-        self.assertEqual(self._feed(9200, True, 1000.5), 200)
-
-        for tick in range(IDLE_CLEAR_TICKS):
-            self.assertEqual(self._feed(9200, False, 1001.0 + tick * 0.5), 200)
-
-        self.assertEqual(self._feed(9400, True, 1003.0), 0)
-        self.assertEqual(self._feed(9450, True, 1003.5), 50)
-
-    def test_transient_gap_does_not_reset_turn(self):
-        self.assertEqual(self._feed(9000, True, 1000.0), 0)
-        for tick in range(IDLE_CLEAR_TICKS - 1):
-            self.assertEqual(self._feed(9000, False, 1000.5 + tick * 0.5), 0)
-        self.assertEqual(self._feed(9100, True, 1002.0), 100)
-
-    def test_missing_metric_retains_value_and_counter_reset_restarts(self):
-        self.assertEqual(self._feed(9000, True, 1000.0), 0)
-        self.assertEqual(self._feed(9200, True, 1000.5), 200)
-
-        missing = make_snapshot(1001.0, [make_slot(task_id=1)], prefill=True)
-        self.c._calculate_speeds(missing)
-        self.assertEqual(missing.prompt_tokens_cached_total, 200)
-        self.assertEqual(self._feed(100, True, 1001.5), 0)
 
 
 if __name__ == "__main__":

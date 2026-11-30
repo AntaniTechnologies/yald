@@ -5,31 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.9.0] - 2026-11-30
 
 ### Added
 
-- **Speculative-decoding metrics:** New per-sample counters parsed from the `/metrics` endpoint (`spec_decode_num_draft_tokens_total`, `spec_decode_num_accepted_tokens_total`, `prompt_tokens_cached_total`, `n_busy_slots_per_decode`), supporting both the Prometheus exposition (`llamacpp:`) and llama.cpp internal (`llamacpp_`) label separators
-- **Draft acceptance panel:** Metrics panel now shows a "Draft Acc" row reporting accepted/draft speculative-decoding tokens with percentage (e.g. `3/4 (75.0%)`), or an em dash when no speculative decoding is active
-- **Cached-token counter:** Metrics panel reports `prompt_tokens_cached_total` (KV-cache prefix reuse) and `n_busy_slots_per_decode` (average concurrent slots per decode step)
-- **Speed-sampling tests:** `test_speeds.py` covers uncapped fast prefill, KV-cache-token exclusion, counter-reset rebaselining, glitch rejection via median filter, multi-slot aggregation, decode-phase attribution, transient vs. sustained idle handling, and draft-acceptance parsing/rendering
+- **Server facts from `/props`:** Metrics panel now shows a Build row (e.g. `b12827-27ded53d0`), a Slots row (total server slots), a Speculative row (speculative decoding type from `default_generation_settings.params["speculative.types"]`), and a Modalities row (enabled modalities joined with commas, or em dash when none)
+- **Sleep state:** Header shows "● SLEEPING" and the Metrics panel State badge shows SLEEPING when the server reports `is_sleeping=true` in `/props`
 
 ### Changed
 
-- **Speed calculation rewritten:** Replaced the two 10-sample moving averages (with hard 499/99 tok/s anomaly caps) with a rolling median-based outlier filter (`SPEED_OUTLIER_FACTOR = 5.0×` the running median) feeding an exponential moving average (`SPEED_EMA_ALPHA = 0.3`). Displayed speeds are no longer hard-capped, so fast models legitimately prefilling at >1000 tok/s read true (only a 20,000 tok/s sanity ceiling remains)
-- **Per-slot counter rebaselining:** Speed deltas are now computed against persistent per-slot `(n_processed, n_decoded, id_task)` baselines that rebaseline silently on counter resets *or* task changes (new request / server restart), instead of emitting negative deltas that cancelled other slots' work
-- **Prefill speed via per-task average:** Prefill speed now uses each task's cumulative `processed / elapsed` average from task start, so quantized token batches (e.g. 512-token chunks) are not divided by a single 500 ms poll interval; Prometheus `prompt_tokens_seconds` still seeds the first sample before local timing is available
-- **KV-cache tokens excluded from prefill speed:** The prefill numerator now counts only newly processed tokens (`n_prompt_tokens_processed`), excluding KV-cache prefix reuse (`n_prompt_tokens_cache`), so a cache hit no longer registers as a speed spike
-- **Phase-accurate attribution:** Each interval's delta is attributed to the phase the slot was in *during* that interval (prefill vs. decoding), so late prompt chunks are never miscounted as generation
-- **Idle clearing buffered:** Speed buffers are now cleared only after `IDLE_CLEAR_TICKS` (3) consecutive idle polls, so transient gaps between back-to-back requests no longer reset smoothing mid-stream
-- **`/metrics` always parsed:** The `/metrics` endpoint is now always parsed for its counters, whereas previously a successful `/props` silently skipped `requests_processing`/`requests_deferred` and the token totals
-- **Draft-acceptance validity:** The "Draft Acc" row shows "invalid" when accepted tokens exceed drafted tokens, and dark-orange/green bands replace the single percentage when acceptance crosses 50 % / 60 %
+- **Prefill label renamed:** The prefill state badge, slot cell and footer activity log now read "READING" instead of "PREFILL" (state detection logic unchanged)
 
-### Fixed
+### Removed
 
-- **Lost concurrency/totals when `/props` succeeds:** Previously, `/metrics` parsing was gated on `/props` failing, so a healthy `/props` response dropped `requests_processing`, `requests_deferred`, and the cumulative token totals from the display
-- **Model-name metric double-parse:** The `llama_model_name` Prometheus metric is now skipped when `/props` already supplied a model name, avoiding a stale fallback overwriting the correct value
-- **Non-finite Prometheus values:** Negative or non-finite metric values are now ignored during parsing, preventing corruption of cumulative counters and speed deltas
+- **Busy/Decode row:** `n_busy_slots_per_decode` counter parsing and display removed to free space in the Metrics panel
+- **Cached Total row:** `prompt_tokens_cached_total`/`prompt_tokens_cached_available` counter parsing, delta computation and display removed to free space in the Metrics panel
 
 ## [1.8.0] - 2026-09-25
 

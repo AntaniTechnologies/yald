@@ -28,7 +28,7 @@ python yald.py --server 192.168.1.10 --debug dump.jsonl  # log raw server respon
 The dashboard is split into a few panels:
 
 - **Header** -- connection status, current time
-- **Metrics** -- state (IDLE / PREFILL / INFERENCE), context usage bar, token counts, concurrency info
+- **Metrics** -- state (IDLE / READING / INFERENCE), context usage bar, token counts, concurrency info
 - **Performance** -- prompt speed and generation speed side by side
 - **Slots** -- 2x2 grid of per-slot state with generation, prompt, and KV cache progress
 - **Footer** -- last few state transitions in an activity log

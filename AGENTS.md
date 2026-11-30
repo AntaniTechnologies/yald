@@ -1,4 +1,4 @@
-YALD (Yet Another Llama Dashboard) v1.7.0 is a real-time terminal UI for monitoring llama-server (https://github.com/ggerganov/llama.cpp) instances.
+YALD (Yet Another Llama Dashboard) v1.9.0 is a real-time terminal UI for monitoring llama-server (https://github.com/ggerganov/llama.cpp) instances.
 
 Copyright 2026 Antani Technologies BV — MIT License
 
@@ -9,7 +9,7 @@ Spins up an async background poller (single `asyncio` loop, no thread/lock) that
 ## Dashboard panels
 
 - **Header** — connection status (ONLINE/OFFLINE), server address (stripped of scheme), and timestamp
-- **Metrics (left)** — state badge (IDLE / PREFILL / ACTIVE), context usage bar with colour-coded thresholds (green ≤ 69.9 %, orange 70–85 %, red > 85 %, blinks > 95 %), token counts (max tokens, processed, generated, prompt total, predicted total, decode calls), concurrency stats (processing, deferred), reasoning format, and model name
+- **Metrics (left)** — state badge (IDLE / READING / ACTIVE), context usage bar with colour-coded thresholds (green ≤ 69.9 %, orange 70–85 %, red > 85 %, blinks > 95 %), token counts (max tokens, processed, generated, prompt total, predicted total, decode calls), concurrency stats (processing, deferred), reasoning format, and model name
 - **Performance (right)** — prompt speed and generation speed displayed side-by-side as `X.X tok/s`
 - **Slots (right column)** — 2×2 grid with per-slot quadrants (Slot 0–3), each showing state badge, generation progress `(n/n_predict)`, prompt progress `(processed/total)`, KV cache bar with percentage, and optional remaining-token counter
 - **Footer** — activity log of the last 5 state transitions
@@ -18,7 +18,7 @@ Spins up an async background poller (single `asyncio` loop, no thread/lock) that
 
 - State detection uses `is_processing` (bool, top-level `/slots` field) combined with `n_decoded` nested at `slot["next_token"][0]["n_decoded"]`:
   - `is_processing=False` → IDLE
-  - `is_processing=True, n_decoded=0` → PREFILL (evaluating prompt)
+  - `is_processing=True, n_decoded=0` → READING (evaluating prompt)
   - `is_processing=True, n_decoded>0` → INFERENCE/ACTIVE (generating tokens)
   - Note: `slot["state"]` integer does NOT exist in the `/slots` JSON schema
 - Calculates token speeds from cumulative counter deltas (`prompt_tokens_total`, `tokens_predicted_total`) with 10-sample moving-average smoothing

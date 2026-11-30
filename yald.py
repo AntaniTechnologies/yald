@@ -1,5 +1,5 @@
 """
-YALD - Yet Another Llama Dashboard (v1.8.0)
+YALD - Yet Another Llama Dashboard (v1.9.0)
 
 A real-time terminal UI for monitoring llama-server instances.
 
@@ -108,9 +108,6 @@ class MetricSnapshot:
     # Prometheus cumulative counters (used for delta-based speed)
     prompt_tokens_total: int = 0
     tokens_predicted_total: int = 0
-    prompt_tokens_cached_total: int = 0
-    prompt_tokens_cached_available: bool = False
-    n_busy_slots_per_decode: float = 0.0
     spec_draft_total: int = 0
     spec_accepted_total: int = 0
     spec_draft_available: bool = False
@@ -129,14 +126,22 @@ class MetricSnapshot:
     # Reasoning (model-specific)
     reasoning_format: str = ""
     reasoning_in_content: bool = False
-    # Model identification from /metrics
+    # Model identification from /metrics or /props
     model_name: str = ""
+    # Server facts from /props
+    build_info: str = ""
+    total_slots: int = 0
+    is_sleeping: bool = False
+    modalities: dict = None   # {"vision": bool, "video": bool, "audio": bool}
+    speculative_types: str = ""
     # Per-slot data (v2)
     slots: list[SlotData] = None
 
     def __post_init__(self):
         if self.slots is None:
             self.slots = []
+        if self.modalities is None:
+            self.modalities = {}
 
 
 # ---------------------------------------------------------------------------
@@ -233,8 +238,6 @@ class MetricsCollector:
         # Consecutive idle polls; buffers are cleared only after a sustained
         # idle period so transient gaps between requests don't reset smoothing.
         self._idle_ticks: int = 0
-        self._cached_baseline: Optional[int] = None
-        self._cached_display: int = 0
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -548,7 +551,7 @@ class MetricsCollector:
         # Use is_processing (bool, top-level) combined with n_decoded which is
         # nested at slot["next_token"][0]["n_decoded"].
         #   is_processing=False            → IDLE
-        #   is_processing=True, n_decoded=0 → PREFILL  (evaluating prompt)
+        #   is_processing=True, n_decoded=0 → READING  (evaluating prompt)
         #   is_processing=True, n_decoded>0 → INFERENCE (generating tokens)
 
         # Per-slot state detection for accurate reporting
@@ -610,6 +613,19 @@ class MetricsCollector:
             elif model_path:
                 # Extract just the filename, remove .gguf extension
                 snapshot.model_name = os.path.basename(model_path).replace(".gguf", "")
+
+            # Server facts from /props (build info, slot count, sleep state,
+            # modalities, speculative type) — independent of /metrics.
+            snapshot.build_info = props_resp.get("build_info", "") or ""
+            snapshot.total_slots = int(props_resp.get("total_slots") or 0)
+            snapshot.is_sleeping = bool(props_resp.get("is_sleeping", False))
+            modalities = props_resp.get("modalities")
+            if isinstance(modalities, dict):
+                snapshot.modalities = modalities
+            ds = props_resp.get("default_generation_settings") or {}
+            params = ds.get("params") or {}
+            if isinstance(params, dict):
+                snapshot.speculative_types = params.get("speculative.types", "") or ""
 
         # --- /metrics (always parsed; counters independent of /props) ----------
         # Previously gated on `not snapshot.model_name`, which meant /props
@@ -779,15 +795,6 @@ class MetricsCollector:
                 if snapshot.inference_speed == 0.0:
                     snapshot.inference_speed = value
 
-            elif metric_name in ("llamacpp:prompt_tokens_cached_total",
-                                   "llamacpp_prompt_tokens_cached_total"):
-                snapshot.prompt_tokens_cached_total = int(value)
-                snapshot.prompt_tokens_cached_available = True
-
-            elif metric_name in ("llamacpp:n_busy_slots_per_decode",
-                                  "llamacpp_n_busy_slots_per_decode"):
-                snapshot.n_busy_slots_per_decode = value
-
             elif metric_name in ("llamacpp:spec_decode_num_draft_tokens_total",
                                   "llamacpp_spec_decode_num_draft_tokens_total"):
                 snapshot.spec_draft_total = int(value)
@@ -863,17 +870,6 @@ class MetricsCollector:
           once local task timing is available.
         """
         is_active = current.is_prefill or current.is_inference
-
-        if current.prompt_tokens_cached_available:
-            raw = current.prompt_tokens_cached_total
-            if (
-                self._cached_baseline is None
-                or raw < self._cached_baseline
-                or (is_active and self._idle_ticks >= IDLE_CLEAR_TICKS)
-            ):
-                self._cached_baseline = raw
-            self._cached_display = max(0, raw - self._cached_baseline)
-        current.prompt_tokens_cached_total = self._cached_display
 
         # Clear stale state only after sustained idleness so transient gaps
         # between back-to-back requests don't reset smoothing mid-stream.
@@ -987,7 +983,7 @@ class MetricsCollector:
 
     def _update_state(self, snapshot: MetricSnapshot) -> None:
         if snapshot.is_prefill:
-            current_state = "PREFILL"
+            current_state = "READING"
         elif snapshot.is_inference:
             current_state = "ACTIVE"
         else:
@@ -1070,6 +1066,7 @@ def make_header(
     server_url: str = "",
     error: Optional[str] = None,
     loading: bool = False,
+    is_sleeping: bool = False,
 ) -> Panel:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1082,6 +1079,8 @@ def make_header(
         status = Text("● LOADING", style="bold dark_orange")
         if error:
             status.append(f" ({error})", style="dim")
+    elif connected and is_sleeping:
+        status = Text("● SLEEPING", style="bold yellow on black")
     elif connected:
         status = Text("● ONLINE", style="bold green")
     else:
@@ -1111,8 +1110,10 @@ def make_metrics_panel(snapshot: MetricSnapshot, _frame: int = 0) -> Panel:
     """Left panel: state, context, progress, token counts, queue, KV cache."""
 
     # --- State badge ---------------------------------------------------
-    if snapshot.is_prefill:
-        state_text = Text("PREFILL", style="bold white on magenta")
+    if snapshot.is_sleeping:
+        state_text = Text("SLEEPING", style="bold yellow on black")
+    elif snapshot.is_prefill:
+        state_text = Text("READING", style="bold white on magenta")
     elif snapshot.is_inference:
         state_text = Text("ACTIVE", style="bold white on green")
     else:
@@ -1167,10 +1168,18 @@ def make_metrics_panel(snapshot: MetricSnapshot, _frame: int = 0) -> Panel:
     table.add_row("Tokens Max:",    f"{snapshot.n_prompt_tokens:,}")
     table.add_row("Processed:",        f"{snapshot.n_prompt_tokens_processed:,}")
     table.add_row("Generated:",        f"{snapshot.n_decoded:,}")
-    table.add_row("Cached Total:", f"{snapshot.prompt_tokens_cached_total:,}")
-    table.add_row("Busy/Decode:",     f"{snapshot.n_busy_slots_per_decode:.2f}")
+
+    # --- Server facts (from /props) --------------------------------------
+    if snapshot.build_info:
+        table.add_row("Build:",        snapshot.build_info)
+    if snapshot.total_slots > 0:
+        table.add_row("Slots:",        f"{snapshot.total_slots}")
+    if snapshot.speculative_types:
+        table.add_row("Speculative:",  snapshot.speculative_types)
+    enabled = [m for m, on in snapshot.modalities.items() if on]
+    table.add_row("Modalities:", f"{', '.join(enabled)}" if enabled else "—")
     if not snapshot.spec_acc_valid:
-        table.add_row("Draft Acc:", "invalid")
+        table.add_row("Draft Acceptance:", "invalid")
     elif snapshot.spec_draft_total > 0:
         _acc = snapshot.spec_accepted_total / snapshot.spec_draft_total * 100
         # ponytail: color thresholds are a UI heuristic; tune if draft-acc
@@ -1181,9 +1190,9 @@ def make_metrics_panel(snapshot: MetricSnapshot, _frame: int = 0) -> Panel:
             _acc_style = 'dark_orange'
         else:
             _acc_style = 'green'
-        table.add_row("Draft Acc:", f"[{_acc_style}]{snapshot.spec_accepted_total:,}/{snapshot.spec_draft_total:,} ({_acc:.1f}%)[/{_acc_style}]")
+        table.add_row("Draft Acceptance:", f"[{_acc_style}]{snapshot.spec_accepted_total:,}/{snapshot.spec_draft_total:,} ({_acc:.1f}%)[/{_acc_style}]")
     else:
-        table.add_row("Draft Acc:", "—")
+        table.add_row("Draft Acceptance:", "—")
 
     table.add_row("")
 
@@ -1278,7 +1287,7 @@ def _build_slot_cell(slot: dict, slot_idx: int,
         state_label = f"Slot {slot_idx} ●"
         state_style = "bold white on magenta"
         border_style = "magenta"
-        state_text = "PREFILL"
+        state_text = "READING"
     elif is_processing and n_decoded > 0:
         state_label = f"Slot {slot_idx} ●"
         state_style = "bold white on green"
@@ -1403,8 +1412,8 @@ def make_footer(collector: MetricsCollector) -> Panel:
             if i > 0:
                 log_text.append(" → ", style="dim")
             time_str = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
-            if state == "PREFILL":
-                log_text.append(f"{time_str} PREFILL",   style="magenta")
+            if state == "READING":
+                log_text.append(f"{time_str} READING",   style="magenta")
             elif state == "ACTIVE":
                 log_text.append(f"{time_str} ACTIVE", style="green")
             else:
@@ -1474,7 +1483,8 @@ class YALDApplication:
             self._log_debug(raw_slots, self.collector.get_last_metrics_text())
 
         self.layout["header"].update(
-            make_header(connected, self.collector.server_url, error, loading)
+            make_header(connected, self.collector.server_url, error, loading,
+                        is_sleeping=snapshot.is_sleeping)
         )
 
         # During LOADING (HTTP 503) the server is reachable — keep rendering
