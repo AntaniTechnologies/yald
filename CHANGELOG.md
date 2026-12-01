@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.11.0] - 2026-12-01
+
+### Added
+
+- **Model state meter:** Full-width "Model state" progress panel above the Slots panel showing one active slot's reading/generating progress (`cached + processed / n_prompt` or `n_decoded / n_predict`), with a single-tone bar and percentage
+- **Cache hit rate:** Per-slot Cache line now shows the KV-cache hit rate (`hit NN%`, cached / n_prompt) alongside the overall progress percentage
+
+### Changed
+
+- **Per-slot cache progress %:** The printed percentage is now overall prompt progress (`cached + processed / n_prompt`), matching the Model state meter, instead of uncached progress (`processed / (n_prompt - cached)`)
+- **Cache ETA smoothing:** Per-slot prefill speed now uses a smoothed EMA (0.4·sample + 0.6·prev) instead of a single raw sample; the ETA is only shown while actively reading and hidden otherwise
+- **Metrics panel:** State badge line removed — the panel now starts with Max Context
+
+### Fixed
+
+- **Progress panel percentage clamping:** The Model state meter percentage is now clamped to 100% (previously could exceed it on stale data)
+
 ## [1.10.0] - 2026-11-30
 
 ### Added

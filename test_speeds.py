@@ -509,7 +509,7 @@ class TestCacheProgress(unittest.TestCase):
         self.c = MetricsCollector()
 
     def test_cache_progress_reading_with_cache(self):
-        """READING with n_cache>0: two-tone bar, printed % = uncached progress."""
+        """READING with n_cache>0: two-tone bar, printed % = overall progress."""
         # Simulate a slot in READING with cached prefix
         slot = make_slot(processed=300, cache=200, decoded=0, processing=True, task_id=1)
         slot.n_prompt_tokens = 1000
@@ -527,18 +527,18 @@ class TestCacheProgress(unittest.TestCase):
         cached_frac = C / N  # 0.2
         processed_frac = P / N  # 0.3
         overall_frac = done / N  # 0.5
-        printed_pct = P / to_process  # 300/800 = 0.375
+        printed_pct = done / N  # 500/1000 = 0.5 (overall progress)
         remaining = N - C - P  # 500
 
         self.assertEqual(to_process, 800)
         self.assertAlmostEqual(cached_frac, 0.2)
         self.assertAlmostEqual(processed_frac, 0.3)
         self.assertAlmostEqual(overall_frac, 0.5)
-        self.assertAlmostEqual(printed_pct, 0.375)
+        self.assertAlmostEqual(printed_pct, 0.5)
         self.assertEqual(remaining, 500)
 
     def test_cache_progress_reading_no_cache(self):
-        """READING with n_cache=0: single-tone bar, printed % = P/N."""
+        """READING with n_cache=0: single-tone bar, printed % = overall progress."""
         N = 1000
         C = 0
         P = 300
@@ -589,9 +589,8 @@ class TestCacheProgress(unittest.TestCase):
         done = min(C_clamped + P_clamped, N)
         self.assertEqual(done, 1000)
 
-        # printed_pct > 1
-        to_process = max(N - C_clamped, 0)
-        printed_pct = min(P_clamped / to_process, 1.0) if to_process > 0 else 0.0
+        # overall progress clamped at 1.0
+        printed_pct = min(done / N, 1.0) if N > 0 else 0.0
         self.assertLessEqual(printed_pct, 1.0)
 
     def test_cache_progress_eta(self):
@@ -659,6 +658,94 @@ class TestCacheProgress(unittest.TestCase):
         id_task = 2
         should_clear = not is_processing or id_task != held.get("id_task")
         self.assertTrue(should_clear)
+
+
+class TestProgressPanel(unittest.TestCase):
+    """Strata-style global model-state bar (separate panel above Slots)."""
+
+    def _render(self, snap, width=100):
+        from yald import make_progress_panel
+        buf = io.StringIO()
+        con = Console(file=buf, width=width, color_system=None, legacy_windows=False)
+        con.print(make_progress_panel(snap, width))
+        return buf.getvalue()
+
+    def _slot(self, reading=False, generating=False, n_prompt=1000, cache=0,
+              processed=0, decoded=0, n_predict=512):
+        sd = SlotData()
+        sd.is_processing = reading or generating
+        sd.n_prompt_tokens = n_prompt
+        sd.n_prompt_tokens_cache = cache
+        sd.n_prompt_tokens_processed = processed
+        sd.n_decoded = decoded
+        sd.n_predicted = n_predict
+        return sd
+
+    def test_reading_progress_pct_and_totals(self):
+        snap = make_snapshot(1000.0, [self._slot(reading=True, cache=200, processed=300)], prefill=True)
+        out = self._render(snap)
+        self.assertIn("Model state", out)
+        self.assertIn("Reading", out)
+        self.assertIn("500 / 1,000 tokens", out)   # cached + processed / n_prompt
+        self.assertIn("50%", out)                   # int(round(100*done/total))
+
+    def test_generating_progress_pct_and_totals(self):
+        snap = make_snapshot(1000.0, [self._slot(generating=True, decoded=256, n_predict=512)], inference=True)
+        out = self._render(snap)
+        self.assertIn("Generating", out)
+        self.assertIn("256 / 512 tokens", out)      # n_decoded / n_predict
+        self.assertIn("50%", out)
+
+    def test_idle_and_unlimited_generation_show_empty_bar(self):
+        idle = self._render(make_snapshot(1000.0, [self._slot()]))
+        self.assertIn("Idle", idle)
+        self.assertNotIn("%", idle)
+        # n_predict=-1 (unlimited): no total -> no percentage, empty bar
+        unlim = self._render(make_snapshot(1000.0, [self._slot(generating=True, decoded=256, n_predict=-1)], inference=True))
+        self.assertIn("Generating", unlim)
+        self.assertNotIn("%", unlim)
+
+    def test_percentage_clamped_to_100(self):
+        # racy/stale data: cached + processed > n_prompt, or n_decoded > n_predict
+        reading = self._render(make_snapshot(1000.0, [self._slot(reading=True, cache=800, processed=400, n_prompt=1000)], prefill=True))
+        self.assertIn("100%", reading)
+        self.assertNotIn("120%", reading)
+        generating = self._render(make_snapshot(1000.0, [self._slot(generating=True, decoded=600, n_predict=512)], inference=True))
+        self.assertIn("100%", generating)
+        self.assertNotIn("117%", generating)
+
+    def test_reading_preferred_over_generating(self):
+        # explicit single-bar preference: a reading slot hides any generating slot
+        snap = make_snapshot(1000.0, [
+            self._slot(reading=True, cache=100, processed=100),
+            self._slot(generating=True, decoded=400, n_predict=512),
+        ], prefill=True, inference=True)
+        out = self._render(snap)
+        self.assertIn("Reading", out)
+        self.assertNotIn("Generating", out)
+        self.assertIn("200 / 1,000 tokens", out)
+
+    def test_offline_hides_progress_and_shows_offline(self):
+        from rich.layout import Layout
+        from yald import YALDApplication, make_offline_panel
+        app = YALDApplication(server_url="http://127.0.0.1:8080")
+        app.collector._connected = False
+        app.console = Console(file=io.StringIO(), width=120, legacy_windows=False, color_system=None)
+        app._update_layout()
+        buf = io.StringIO()
+        Console(file=buf, width=120, height=24, legacy_windows=False, color_system=None).print(app.layout)
+        out = buf.getvalue()
+        self.assertFalse(app.layout["progress"].visible)          # no empty strip
+        self.assertNotIn("Model state", out)
+        self.assertIn("CONNECTION LOST", out)                     # offline panel actually renders
+        self.assertEqual(app.layout["content"].children, [])       # content reset to a leaf
+        # reconnect restores normal split + progress
+        app.collector._connected = True
+        app._update_layout()
+        self.assertTrue(app.layout["progress"].visible)
+        self.assertEqual({c.name for c in app.layout["content"].children}, {"left", "right"})
+        self.assertIsNotNone(app.layout.get("metrics"))
+        self.assertIsNotNone(app.layout.get("slots"))
 
 
 if __name__ == "__main__":

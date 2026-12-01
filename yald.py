@@ -88,7 +88,7 @@ class SlotData:
     cache_cached_frac: float = 0.0       # cached / n_prompt
     cache_processed_frac: float = 0.0    # processed_this_turn / n_prompt
     cache_overall_frac: float = 0.0      # (cached + processed) / n_prompt (bar fill)
-    cache_printed_pct: float = 0.0       # processed / (n_prompt - cached) (printed %)
+    cache_printed_pct: float = 0.0       # overall progress (cached + processed) / n_prompt
     cache_to_process: int = 0            # n_prompt - cached
     cache_remaining_tokens: int = 0      # n_prompt - cached - processed
     cache_eta_seconds: float = 0.0       # remaining / prefill_speed
@@ -258,6 +258,7 @@ class MetricsCollector:
         # delta computation; rebaselined on task changes or counter resets.
         self._slot_baselines: dict[int, tuple[int, int, Optional[int]]] = {}
         self._prefill_task_starts: dict[int, tuple[int, float]] = {}
+        self._slot_speed_ema: dict[int, float] = {}
         # Consecutive idle polls; buffers are cleared only after a sustained
         # idle period so transient gaps between requests don't reset smoothing.
         self._idle_ticks: int = 0
@@ -460,7 +461,7 @@ class MetricsCollector:
         slot_data.cache_processed_frac = P / N if N > 0 else 0.0
         slot_data.cache_overall_frac = done / N if N > 0 else 0.0
         slot_data.cache_to_process = to_process
-        slot_data.cache_printed_pct = (P / to_process) if to_process > 0 else 0.0
+        slot_data.cache_printed_pct = (done / N) if N > 0 else 0.0
         slot_data.cache_remaining_tokens = max(N - C - P, 0)
 
         # READING = is_processing && n_decoded == 0
@@ -1005,8 +1006,6 @@ class MetricsCollector:
 
         pred_delta = 0
         prefill_candidates: list[float] = []
-        # Per-slot prefill speeds for ETA
-        slot_prefill_speeds: dict[int, float] = {}
         sample_clock = (
             current.sample_time if current.sample_time > 0 else current.timestamp
         )
@@ -1024,6 +1023,7 @@ class MetricsCollector:
             new_task = baseline is not None and seen[2] != baseline[2]
 
             if baseline is None or reset or new_task:
+                self._slot_speed_ema.pop(i, None)
                 self._slot_baselines[i] = seen
                 if slot_data.is_processing and slot_data.n_decoded == 0:
                     self._prefill_task_starts[i] = (seen[0], sample_clock)
@@ -1053,7 +1053,11 @@ class MetricsCollector:
                     if elapsed > 0 and processed > 0:
                         slot_speed = processed / elapsed
                         prefill_candidates.append(slot_speed)
-                        slot_prefill_speeds[i] = slot_speed
+                        prev_speed = self._slot_speed_ema.get(i, 0.0)
+                        self._slot_speed_ema[i] = (
+                            slot_speed if prev_speed <= 0.0
+                            else 0.4 * slot_speed + 0.6 * prev_speed
+                        )
 
         for i in tuple(self._slot_baselines):
             if i >= len(current.slots):
@@ -1089,14 +1093,16 @@ class MetricsCollector:
 
         # Assign per-slot prefill speed and compute ETA
         for i, slot_data in enumerate(current.slots):
-            slot_speed = slot_prefill_speeds.get(i, 0.0)
-            # If no local measurement yet, fall back to global prefill_ema
+            # Per-slot smoothed speed; fall back to the global prefill EMA when
+            # this slot has no local measurement yet.
+            slot_speed = self._slot_speed_ema.get(i, 0.0)
             if slot_speed <= 0.0 and slot_data.is_processing and slot_data.n_decoded == 0:
                 slot_speed = self._prefill_ema
             slot_data.prefill_speed = slot_speed
 
-            # Compute ETA: remaining_tokens / speed (excluding cached tokens)
-            if slot_speed > 0.0 and slot_data.cache_remaining_tokens > 0:
+            # ETA only while actively reading (prefill in progress)
+            reading = slot_data.is_processing and slot_data.n_decoded == 0
+            if reading and slot_speed > 0.0 and slot_data.cache_remaining_tokens > 0:
                 slot_data.cache_eta_seconds = slot_data.cache_remaining_tokens / slot_speed
             else:
                 slot_data.cache_eta_seconds = 0.0
@@ -1182,18 +1188,27 @@ def create_layout() -> Layout:
         Layout(name="body"),
         Layout(name="footer", size=3),
     )
-    layout["body"].split_row(
+    layout["body"].split(
+        Layout(name="progress", size=4),
+        Layout(name="content"),
+    )
+    _split_content(layout["body"]["content"])
+    return layout
+
+
+def _split_content(content: Layout) -> None:
+    """Fill the content layout with the normal left/right (metrics + slots) split."""
+    content.split_row(
         Layout(name="left",       ratio=2),
         Layout(name="right",      ratio=3),
     )
-    layout["left"].split(
+    content["left"].split(
         Layout(name="metrics"),
         Layout(name="performance", size=5),
     )
-    layout["right"].split(
+    content["right"].split(
         Layout(name="slots"),
     )
-    return layout
 
 
 # ---------------------------------------------------------------------------
@@ -1248,22 +1263,9 @@ def make_header(
 def make_metrics_panel(snapshot: MetricSnapshot, _frame: int = 0) -> Panel:
     """Left panel: state, context, progress, token counts, queue, KV cache."""
 
-    # --- State badge ---------------------------------------------------
-    if snapshot.is_sleeping:
-        state_text = Text("SLEEPING", style="bold yellow on black")
-    elif snapshot.is_prefill:
-        state_text = Text("READING", style="bold white on magenta")
-    elif snapshot.is_inference:
-        state_text = Text("ACTIVE", style="bold white on green")
-    else:
-        state_text = Text("IDLE", style="bold white on blue")
-
     table = Table.grid(expand=True)
     table.add_column(style="cyan", width=22)
     table.add_column(style="bold white")
-
-    table.add_row("State:", state_text)
-    table.add_row("")
 
     # --- Context usage bar -----------------------------------------------
     # Context occupancy = full prompt length + generated tokens.
@@ -1476,7 +1478,7 @@ def _build_slot_cell(slot_data: SlotData, slot_idx: int,
         cache_label.append("░" * empty_w, style="dim")
     cache_label.append("] ", style="cyan")
 
-    # Printed percentage: uncached progress (processed / (n_prompt - n_cache))
+    # Printed percentage: overall prompt progress (cached + processed) / n_prompt
     if cache_active or held:
         if cache_printed_pct >= 1.0:
             pct_str = "100%"
@@ -1484,6 +1486,12 @@ def _build_slot_cell(slot_data: SlotData, slot_idx: int,
             pct_str = f"{cache_printed_pct * 100:.1f}%"
     else:
         pct_str = "—"
+
+    # Cache hit rate: fraction of the prompt reused from KV cache (free work)
+    if (cache_active or held) and cache_cached_frac > 0.0:
+        hit_str = f"hit {cache_cached_frac * 100:.0f}%"
+    else:
+        hit_str = ""
 
     # ETA
     if cache_active and cache_eta_seconds > 0:
@@ -1497,6 +1505,8 @@ def _build_slot_cell(slot_data: SlotData, slot_idx: int,
         eta_str = "ETA —"
 
     cache_label.append(pct_str, style="bold white")
+    cache_label.append("  ", style="")
+    cache_label.append(hit_str, style="dim")
     cache_label.append("  ", style="")
     cache_label.append(eta_str, style="dim")
 
@@ -1574,6 +1584,64 @@ def make_slots_panel(connected: bool, slots: list[SlotData], term_height: int,
         return Panel(table, title="[bold]Slots[/bold]", border_style="dim", expand=True)
 
     return Panel(table, title="[bold]Slots[/bold]", border_style="yellow", expand=True)
+
+
+def make_progress_panel(snapshot: MetricSnapshot, width: int = 80) -> Panel:
+    """Full-width Strata-style model-state progress bar, own space above Slots.
+
+    Mimics Strata TUI Overview (`overview.py`): single-tone `█`/`░` bar,
+    `n = int(round(clamp(frac, 0, 1) * width))`, `pct = int(round(100 * done / total))`
+    clamped 0..100, `done / total tokens · pct%`.  Reading → prompt-read/total
+    (`n_prompt_tokens_cache + n_prompt_tokens_processed` / `n_prompt_tokens`);
+    Generating → generated/max_tokens (`n_decoded` / `n_predict`).
+    One active slot is shown; a *reading* slot is preferred over any *generating*
+    slot, so a generating slot is hidden while any slot is reading (single bar);
+    idle shows an empty bar.
+    """
+    reading = next(
+        (s for s in snapshot.slots if s.is_processing and s.n_decoded == 0), None
+    )
+    generating = next(
+        (s for s in snapshot.slots if s.is_processing and s.n_decoded > 0), None
+    )
+
+    done: Optional[float] = None
+    total: Optional[float] = None
+    if reading is not None:
+        state = "Reading"
+        color = "blue"
+        total = reading.n_prompt_tokens
+        done = reading.n_prompt_tokens_cache + reading.n_prompt_tokens_processed
+    elif generating is not None:
+        state = "Generating"
+        color = "green"
+        total = generating.n_predicted
+        done = generating.n_decoded
+    else:
+        state = "Idle"
+        color = "dim"
+
+    # Panel border (2) + padding; reserve a full-width bar like Strata's bar_w.
+    bar_w = max(20, width - 4)
+
+    label = Text()
+    label.append("Model state  ", style="bold cyan")
+    label.append(state, style=color if state != "Idle" else "dim")
+    if done is not None and total and total > 0:
+        pct = max(0, min(100, int(round(100 * done / total))))
+        right = f"{done:,.0f} / {total:,.0f} tokens · {pct}%"
+        label.append(" " * max(2, bar_w - len(label.plain) - len(right)) + right, style="white")
+
+    frac = 0.0
+    if done is not None and total and total > 0:
+        frac = max(0.0, min(1.0, done / total))
+    n = int(round(frac * bar_w))
+
+    bar = Text(no_wrap=True)
+    bar.append("█" * n, style=color)
+    bar.append("░" * (bar_w - n), style="dim")
+
+    return Panel(Group(label, bar), border_style="dim", expand=True, padding=(0, 1))
 
 
 def make_footer(collector: MetricsCollector) -> Panel:
@@ -1665,7 +1733,15 @@ class YALDApplication:
 
         # During LOADING (HTTP 503) the server is reachable — keep rendering
         # the last good snapshot instead of the offline panel.
+        content = self.layout["content"]
         if connected or loading:
+            # Rebuild the content split if a previous offline frame removed it.
+            if not content.children:
+                _split_content(content)
+            self.layout["progress"].visible = True
+            self.layout["progress"].update(
+                make_progress_panel(snapshot, self.console.size.width)
+            )
             self.layout["metrics"].update(make_metrics_panel(snapshot, self._frame))
             self.layout["performance"].update(
                 make_performance_panel(snapshot, self.collector)
@@ -1677,7 +1753,11 @@ class YALDApplication:
                                  self.collector.get_slot_cacheprog_last())
             )
         else:
-            self.layout["body"].update(make_offline_panel(error or "Unknown error"))
+            # Offline: no empty progress strip; replace content with the offline
+            # panel (content has children, so reset the split before update).
+            self.layout["progress"].visible = False
+            content.unsplit()
+            content.update(make_offline_panel(error or "Unknown error"))
 
         self.layout["footer"].update(make_footer(self.collector))
 
