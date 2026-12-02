@@ -1,5 +1,5 @@
 """
-YALD - Yet Another Llama Dashboard (v1.9.0)
+YALD - Yet Another Llama Dashboard (v1.12.0)
 
 A real-time terminal UI for monitoring llama-server instances.
 
@@ -262,6 +262,10 @@ class MetricsCollector:
         # Consecutive idle polls; buffers are cleared only after a sustained
         # idle period so transient gaps between requests don't reset smoothing.
         self._idle_ticks: int = 0
+
+        # Local request history (lost on close): last 25 finished requests.
+        self._request_history: list[dict] = []
+        self._slot_task_last: dict[int, dict] = {}
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -666,6 +670,8 @@ class MetricsCollector:
                 any_processing = True
                 if slot_data.n_decoded > 0:
                     any_decoding = True
+
+        self._update_request_history(per_slot_data, now)
 
         # Snapshot state from aggregated per-slot data
         snapshot.is_prefill = any_processing and not any_decoding
@@ -1176,6 +1182,34 @@ class MetricsCollector:
         """Return the per-slot held cache-progress state for READING→ACTIVE hold-last."""
         return {k: dict(v) for k, v in self._slot_cacheprog_last.items()}
 
+    def get_request_history(self) -> list[dict]:
+        """Return the last 25 finished requests (newest first)."""
+        return list(reversed(self._request_history))
+
+    def _update_request_history(self, slots: list[SlotData], now: float) -> None:
+        """Finalize finished requests from per-slot id_task transitions."""
+        for idx, sd in enumerate(slots):
+            prev = self._slot_task_last.get(idx)
+            if (prev is not None
+                    and (sd.id_task != prev["id_task"] or not sd.is_processing)
+                    and prev["was_processing"]
+                    and (prev["n_prompt"] > 0 or prev["n_decoded"] > 0)):
+                self._request_history.append({
+                    "time": now,
+                    "prompt_tokens": prev["n_prompt"],
+                    "output_tokens": prev["n_decoded"],
+                    "cached_tokens": prev["n_cache"],
+                })
+                if len(self._request_history) > 25:
+                    self._request_history.pop(0)
+            self._slot_task_last[idx] = {
+                "id_task": sd.id_task,
+                "n_prompt": sd.n_prompt_tokens,
+                "n_decoded": sd.n_decoded,
+                "n_cache": sd.n_prompt_tokens_cache,
+                "was_processing": sd.is_processing,
+            }
+
 
 # ---------------------------------------------------------------------------
 # Layout builder
@@ -1207,7 +1241,7 @@ def _split_content(content: Layout) -> None:
         Layout(name="performance", size=5),
     )
     content["right"].split(
-        Layout(name="slots"),
+        Layout(name="activity"),
     )
 
 
@@ -1398,7 +1432,7 @@ def _build_slot_cell(slot_data: SlotData, slot_idx: int,
 
     Uses SlotData which contains pre-computed cache progress fields.
     """
-    inner_height = 10
+    # Only lines that are actually printed — no empty padding at the bottom.
 
     # Use held state if available (for READING→ACTIVE hold-last)
     if held and held.get("held", False):
@@ -1516,7 +1550,7 @@ def _build_slot_cell(slot_data: SlotData, slot_idx: int,
         rem = n_remain
         rem_label = f"  Remaining: {rem:,} tok"
 
-    # --- Assemble cell content, always *inner_height* lines ----------------
+    # --- Assemble cell content -----------------------------------------------
     lines: list[Text] = [
         Text(f"{state_label}  {state_text}", style=state_style),
         Text(gen_label, style="bold white"),
@@ -1525,69 +1559,90 @@ def _build_slot_cell(slot_data: SlotData, slot_idx: int,
     ]
     if rem_label:
         lines.append(Text(rem_label, style="dim"))
-    # Pad or truncate to exactly *inner_height* lines
-    while len(lines) < inner_height:
-        lines.append(Text(style=""))
-    lines = lines[:inner_height]
 
     inner = Table.grid(expand=False)
     inner.add_column()
     for line in lines:
         inner.add_row(line)
 
-    return Panel(inner, title=None, border_style=border_style, expand=False, height=13)
+    return Panel(inner, title=None, border_style=border_style, expand=False)
 
 
-def make_slots_panel(connected: bool, slots: list[SlotData], term_height: int,
-                     slot_kv_high: Optional[dict[int, int]] = None,
-                     slot_kv_last: Optional[dict[int, int]] = None,
-                     slot_cacheprog_last: Optional[dict[int, dict]] = None) -> Panel:
-    """Slots panel: 4 quadrants (Slot 0-3) with state, generation/prompt/Cache progress bars.
+def make_activity_panel(connected: bool, slots: list[SlotData], term_height: int,
+                        slot_kv_high: Optional[dict[int, int]] = None,
+                        slot_kv_last: Optional[dict[int, int]] = None,
+                        slot_cacheprog_last: Optional[dict[int, dict]] = None,
+                        request_history: Optional[list[dict]] = None,
+                        term_width: int = 80) -> Panel:
+    """Activity panel: 4 slot quadrants (Slot 0-3) + a Requests table below.
 
-    Each quadrant is a fixed 13-row panel (11 inner lines + top/bottom borders),
-    independent of terminal size or content length.
-
-    Only slots that actually exist in the snapshot are painted. Any slot index
-    beyond the server-reported count is silently skipped (no placeholder drawn).
+    Each quadrant prints only the lines that are actually shown — no empty
+    padding at the bottom — freeing space for the Requests table.  The
+    Requests table shows up to 12 recent finished requests (newest first);
+    the title reports how many rows fit and how many are kept (max 25).
     """
+    quad = Table.grid(expand=True)
+    quad.add_column(justify="center", ratio=1)
+    quad.add_column(justify="center", ratio=1)
 
-    table = Table.grid(expand=True)
-    table.add_column(justify="center", ratio=1)
-    table.add_column(justify="center", ratio=1)
-
-    # Top row: Slot 0 & Slot 1
     top_cells = [None, None]
     for slot_idx in range(0, 2):
         if slot_idx < len(slots):
-            slot_data = slots[slot_idx]
-            # Get held state for this slot if available
             held = slot_cacheprog_last.get(slot_idx) if slot_cacheprog_last else None
-            top_cells[slot_idx - 0] = _build_slot_cell(slot_data, slot_idx, held)
+            top_cells[slot_idx] = _build_slot_cell(slots[slot_idx], slot_idx, held)
         else:
-            # Slot doesn't exist — skip this cell entirely (leave None)
-            top_cells[slot_idx - 0] = None
-    table.add_row(*top_cells)
+            top_cells[slot_idx] = None
+    quad.add_row(*top_cells)
 
-    # Bottom row: Slot 2 & Slot 3
     bottom_cells = [None, None]
     for slot_idx in range(2, 4):
         if slot_idx < len(slots):
-            slot_data = slots[slot_idx]
             held = slot_cacheprog_last.get(slot_idx) if slot_cacheprog_last else None
-            bottom_cells[slot_idx - 2] = _build_slot_cell(slot_data, slot_idx, held)
+            bottom_cells[slot_idx - 2] = _build_slot_cell(slots[slot_idx], slot_idx, held)
         else:
-            # Slot doesn't exist — skip this cell entirely (leave None)
             bottom_cells[slot_idx - 2] = None
-    table.add_row(*bottom_cells)
+    quad.add_row(*bottom_cells)
 
+    # --- Requests table (refactored from YASD's make_requests_panel) ---------
+    history = request_history or []
+    kept = len(history)
+    rows = min(len(history), 12)
+
+    table = Table.grid(expand=True)
+    table.add_column(style="cyan", width=8, justify="left")
+    table.add_column(style="bold white", width=7, justify="left")
+    table.add_column(width=9, justify="right")
+    table.add_column(width=9, justify="right")
+    table.add_column(width=8, justify="right")
+
+    table.add_row("Time", "Status", "Prompt", "Output", "Hit")
+    for r in history[:rows]:
+        t = datetime.fromtimestamp(r["time"]).strftime("%H:%M:%S") if r.get("time") else "—"
+        prompt = r.get("prompt_tokens")
+        output = r.get("output_tokens")
+        cached = r.get("cached_tokens")
+        hit = f"{cached / prompt * 100:.0f}%" if (prompt and cached is not None) else "—"
+        table.add_row(t, "Done",
+                      f"{prompt:,}" if prompt is not None else "—",
+                      f"{output:,}" if output is not None else "—",
+                      hit)
+    if kept == 0:
+        table.add_row("—", "no requests yet", "—", "—", "—")
+
+    body = Table.grid(expand=True)
+    body.add_column()
+    body.add_row(quad)
+    body.add_row(table)
+
+    title = f"[bold]Activity[/bold] [dim]· Requests {rows} of {kept} kept[/dim]"
     if not connected or not slots:
-        return Panel(table, title="[bold]Slots[/bold]", border_style="dim", expand=True)
+        return Panel(body, title=title, border_style="dim", expand=True)
 
-    return Panel(table, title="[bold]Slots[/bold]", border_style="yellow", expand=True)
+    return Panel(body, title=title, border_style="yellow", expand=True)
 
 
 def make_progress_panel(snapshot: MetricSnapshot, width: int = 80) -> Panel:
-    """Full-width Strata-style model-state progress bar, own space above Slots.
+    """Full-width Strata-style model-state progress bar, own space above Activity.
 
     Mimics Strata TUI Overview (`overview.py`): single-tone `█`/`░` bar,
     `n = int(round(clamp(frac, 0, 1) * width))`, `pct = int(round(100 * done / total))`
@@ -1746,11 +1801,13 @@ class YALDApplication:
             self.layout["performance"].update(
                 make_performance_panel(snapshot, self.collector)
             )
-            self.layout["slots"].update(
-                make_slots_panel(connected, snapshot.slots, height,
-                                 self.collector.get_slot_kv_high(),
-                                 self.collector.get_slot_kv_last(),
-                                 self.collector.get_slot_cacheprog_last())
+            self.layout["activity"].update(
+                make_activity_panel(connected, snapshot.slots, height,
+                                     self.collector.get_slot_kv_high(),
+                                     self.collector.get_slot_kv_last(),
+                                     self.collector.get_slot_cacheprog_last(),
+                                     self.collector.get_request_history(),
+                                     self.console.size.width)
             )
         else:
             # Offline: no empty progress strip; replace content with the offline

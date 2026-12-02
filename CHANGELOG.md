@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.12.0] - 2026-12-02
+
+### Changed
+
+- **Slots → Activity:** The Slots panel is renamed to Activity (layout key `slots` → `activity`, title `Activity`)
+- **Compact slot quadrants:** Slot cells now print only the lines actually shown (no empty bottom padding, no fixed 13-row height), freeing vertical space for the Requests table
+
+### Added
+
+- **Requests table:** Activity panel now includes a Requests table below the slot grid (refactored from YASD's `make_requests_panel`) listing time, status (Done), prompt tokens, output tokens and cache hit rate; shows up to 12 rows with `N of M kept` in the title
+- **Local request history:** `MetricsCollector` finalizes finished requests on per-slot `id_task` change or slot going idle and keeps the last 25 (lost on close), exposed via `get_request_history()`
+
 ## [1.11.0] - 2026-12-01
 
 ### Added

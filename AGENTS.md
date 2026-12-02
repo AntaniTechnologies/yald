@@ -1,4 +1,4 @@
-YALD (Yet Another Llama Dashboard) v1.11.0 is a real-time terminal UI for monitoring llama-server (https://github.com/ggerganov/llama.cpp) instances.
+YALD (Yet Another Llama Dashboard) v1.12.0 is a real-time terminal UI for monitoring llama-server (https://github.com/ggerganov/llama.cpp) instances.
 
 Copyright 2026 Antani Technologies BV — MIT License
 
@@ -9,10 +9,10 @@ Spins up an async background poller (single `asyncio` loop, no thread/lock) that
 ## Dashboard panels
 
 - **Header** — connection status (ONLINE/OFFLINE), server address (stripped of scheme), and timestamp
-- **Model state (full width, above Slots)** — single-tone progress bar for one active slot (reading preferred): reading shows `cached + processed / n_prompt`, generating shows `n_decoded / n_predict`, idle shows an empty bar; percentage clamped to 100%
+- **Model state (full width, above Activity)** — single-tone progress bar for one active slot (reading preferred): reading shows `cached + processed / n_prompt`, generating shows `n_decoded / n_predict`, idle shows an empty bar; percentage clamped to 100%
 - **Metrics (left)** — context usage bar with colour-coded thresholds (green ≤ 69.9 %, orange 70–85 %, red > 85 %, blinks > 95 %), token counts (max tokens, processed, generated, prompt total, predicted total, decode calls), concurrency stats (processing, deferred), reasoning format, and model name
 - **Performance (right)** — prompt speed and generation speed displayed side-by-side as `X.X tok/s`
-- **Slots (right column)** — 2×2 grid with per-slot quadrants (Slot 0–3), each showing state badge, generation progress `(n/n_predict)`, prompt progress `(cached+processed/total)`, **Cache progress bar** (two-tone `0 → n_prompt_tokens`: cached prefix in orange, freshly processed in magenta, printed % = overall prompt progress `(cached + processed) / n_prompt`, plus a cache hit rate (`hit NN%`, cached / n_prompt) and an ETA based on smoothed per-slot prefill speed (shown only while actively reading)), and optional remaining-token counter. The Cache bar **replaces** the former KV cache bar. During READING→ACTIVE transition the last bar/%/ETA is held; cleared on idle or new task. Full cache hit (`cached == n_prompt`) hides the bar (instant ACTIVE).
+- **Activity (right column)** — 2×2 grid of per-slot quadrants (Slot 0–3), each showing state badge, generation progress `(n/n_predict)`, prompt progress `(cached+processed/total)`, **Cache progress bar** (two-tone `0 → n_prompt_tokens`: cached prefix in orange, freshly processed in magenta, printed % = overall prompt progress `(cached + processed) / n_prompt`, plus a cache hit rate (`hit NN%`, cached / n_prompt) and an ETA based on smoothed per-slot prefill speed (shown only while actively reading)), and optional remaining-token counter. Quadrants print only the lines actually shown (no empty bottom padding). The Cache bar **replaces** the former KV cache bar. During READING→ACTIVE transition the last bar/%/ETA is held; cleared on idle or new task. Full cache hit (`cached == n_prompt`) hides the bar (instant ACTIVE). Below the grid: a **Requests** table (local history of the last 25 finished requests, lost on close; shows up to 12 rows with `N of M kept` in the title) listing time, status, prompt tokens, output tokens and cache hit rate.
 - **Footer** — activity log of the last 5 state transitions
 
 ## Key technical details
