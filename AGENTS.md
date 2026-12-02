@@ -1,4 +1,4 @@
-YALD (Yet Another Llama Dashboard) v1.12.0 is a real-time terminal UI for monitoring llama-server (https://github.com/ggerganov/llama.cpp) instances.
+YALD (Yet Another Llama Dashboard) v1.12.1 is a real-time terminal UI for monitoring llama-server (https://github.com/ggerganov/llama.cpp) instances.
 
 Copyright 2026 Antani Technologies BV — MIT License
 

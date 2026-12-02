@@ -4,7 +4,7 @@
 
 **YALD** (Yet Another Llama Dashboard) is a real-time terminal UI for monitoring `llama-server` instances (from llama.cpp). It polls `/health`, `/slots`, `/metrics`, and `/props` endpoints every 500 ms and renders a flicker-free dashboard at 10 FPS using the Rich library.
 
-- **Version:** 1.12.0 (check `pyproject.toml` for current)
+- **Version:** 1.12.1 (check `pyproject.toml` for current)
 - **Language:** Python 3.10+
 - **Single file:** `yald.py` (~1200 lines)
 - **License:** MIT (Copyright 2026 Antani Technologies BV)

@@ -1,5 +1,5 @@
 """
-YALD - Yet Another Llama Dashboard (v1.12.0)
+YALD - Yet Another Llama Dashboard (v1.12.1)
 
 A real-time terminal UI for monitoring llama-server instances.
 
@@ -1194,20 +1194,31 @@ class MetricsCollector:
                     and (sd.id_task != prev["id_task"] or not sd.is_processing)
                     and prev["was_processing"]
                     and (prev["n_prompt"] > 0 or prev["n_decoded"] > 0)):
+                started = prev.get("started", now)
+                duration = max(now - started, 0.0)
+                output = prev["n_decoded"]
+                tok_s = (output / duration) if duration > 0 and output > 0 else None
                 self._request_history.append({
                     "time": now,
                     "prompt_tokens": prev["n_prompt"],
-                    "output_tokens": prev["n_decoded"],
+                    "output_tokens": output,
                     "cached_tokens": prev["n_cache"],
+                    "tok_s": tok_s,
                 })
                 if len(self._request_history) > 25:
                     self._request_history.pop(0)
+            started = None
+            if sd.is_processing and (prev is None or sd.id_task != prev["id_task"]):
+                started = now
+            elif prev is not None and prev.get("started") is not None:
+                started = prev["started"]
             self._slot_task_last[idx] = {
                 "id_task": sd.id_task,
                 "n_prompt": sd.n_prompt_tokens,
                 "n_decoded": sd.n_decoded,
                 "n_cache": sd.n_prompt_tokens_cache,
                 "was_processing": sd.is_processing,
+                "started": started,
             }
 
 
@@ -1613,21 +1624,26 @@ def make_activity_panel(connected: bool, slots: list[SlotData], term_height: int
     table.add_column(style="bold white", width=7, justify="left")
     table.add_column(width=9, justify="right")
     table.add_column(width=9, justify="right")
+    table.add_column(width=9, justify="right")
+    table.add_column(width=8, justify="right")
     table.add_column(width=8, justify="right")
 
-    table.add_row("Time", "Status", "Prompt", "Output", "Hit")
+    table.add_row("Time", "Status", "Prompt", "Reused", "Output", "Tok/s", "Hit")
     for r in history[:rows]:
         t = datetime.fromtimestamp(r["time"]).strftime("%H:%M:%S") if r.get("time") else "—"
         prompt = r.get("prompt_tokens")
         output = r.get("output_tokens")
         cached = r.get("cached_tokens")
+        tok_s = r.get("tok_s")
         hit = f"{cached / prompt * 100:.0f}%" if (prompt and cached is not None) else "—"
         table.add_row(t, "Done",
                       f"{prompt:,}" if prompt is not None else "—",
+                      f"{cached:,}" if cached is not None else "—",
                       f"{output:,}" if output is not None else "—",
+                      f"{tok_s:.1f}" if tok_s is not None else "—",
                       hit)
     if kept == 0:
-        table.add_row("—", "no requests yet", "—", "—", "—")
+        table.add_row("—", "no requests yet", "—", "—", "—", "—", "—")
 
     body = Table.grid(expand=True)
     body.add_column()

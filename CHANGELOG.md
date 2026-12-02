@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.12.1] - 2026-12-02
+
+### Added
+
+- **Requests table columns:** Reused (cache tokens reused per run) and Tok/s (average generation speed of the finished run, `output_tokens / elapsed`) columns added to the Activity panel's Requests table; Reused/Output column order swapped to Prompt / Reused / Output / Tok/s / Hit
+
 ## [1.12.0] - 2026-12-02
 
 ### Changed
