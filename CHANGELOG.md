@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.13.1] - 2026-12-03
+
+### Added
+
+- **Last-turn speed fallback in Performance panel:** When prompt speed or generation speed would show `0.0` (idle), the panel now displays the last completed turn's average with a `last turn` label below the value. Prompt speed uses processed tokens (KV-cache excluded) ÷ reading time; generation speed uses the previous turn's `Tok/s` from the Requests table. No label while actively reading/generating, and `0.0` with no label before any turn has completed.
+- **Per-turn prompt speed tracking:** `MetricsCollector` now records per-slot reading-phase spans (`_reading_spans`) and computes the finished reading average (`_turn_prompt_speed`), exposing `get_last_turn_prompt_speed()` for the Performance panel fallback.
+
+### Changed
+
+- **Performance panel height:** Increased from 5 to 6 rows to accommodate the optional `last turn` label row.
+- **Performance panel rendering:** `make_performance_panel()` now accepts a `collector` argument to fetch last-turn averages and request history for idle fallbacks.
+
+### Fixed
+
+- **Request history finalization logic:** Refactored `_update_request_history()` with clearer `request_ended` condition and integrated per-turn prompt speed calculation on reading-end and request-end boundaries.
+
+### Tests
+
+- **`TestLastTurnPerformance` suite:** New tests in `test_speeds.py` covering prompt speed last-turn average with idle label, generation speed fallback from Requests table, and zero-with-no-label behavior before any turn completes.
+
 ## [1.13.0] - 2026-12-03
 
 ### Added

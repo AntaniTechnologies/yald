@@ -1,5 +1,5 @@
 """
-YALD - Yet Another Llama Dashboard (v1.13.0)
+YALD - Yet Another Llama Dashboard (v1.13.1)
 
 A real-time terminal UI for monitoring llama-server instances.
 
@@ -268,6 +268,13 @@ class MetricsCollector:
         # Local request history (lost on close): last 25 finished requests.
         self._request_history: list[dict] = []
         self._slot_task_last: dict[int, dict] = {}
+        # Per-turn prompt-speed tracking: reading-phase spans per slot, the
+        # finished reading average for the current turn per slot, and the last
+        # completed turn's average prefill speed (processed / reading time,
+        # KV-cache excluded) shown when PROMPT SPEED is idle.
+        self._reading_spans: dict[int, dict] = {}
+        self._turn_prompt_speed: dict[int, float] = {}
+        self._last_turn_prompt_speed: float = 0.0
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -1188,14 +1195,21 @@ class MetricsCollector:
         """Return the last 25 finished requests (newest first)."""
         return list(reversed(self._request_history))
 
+    def get_last_turn_prompt_speed(self) -> float:
+        """Last completed turn's average prefill speed (tok/s, KV-cache excluded)."""
+        return self._last_turn_prompt_speed
+
     def _update_request_history(self, slots: list[SlotData], now: float) -> None:
         """Finalize finished requests from per-slot id_task transitions."""
         for idx, sd in enumerate(slots):
             prev = self._slot_task_last.get(idx)
-            if (prev is not None
-                    and (sd.id_task != prev["id_task"] or not sd.is_processing)
-                    and prev["was_processing"]
-                    and (prev["n_prompt"] > 0 or prev["n_decoded"] > 0)):
+            request_ended = (
+                prev is not None
+                and (sd.id_task != prev["id_task"] or not sd.is_processing)
+                and prev["was_processing"]
+                and (prev["n_prompt"] > 0 or prev["n_decoded"] > 0)
+            )
+            if request_ended:
                 started = prev.get("started", now)
                 duration = max(now - started, 0.0)
                 output = prev["n_decoded"]
@@ -1210,6 +1224,31 @@ class MetricsCollector:
                 })
                 if len(self._request_history) > 25:
                     self._request_history.pop(0)
+
+            # Per-turn prompt speed: reading-phase span per slot; on reading
+            # end, record processed tokens / reading time (KV-cache excluded).
+            reading = sd.is_processing and sd.n_decoded == 0
+            span = self._reading_spans.get(idx)
+            processed = sd.n_prompt_tokens_processed
+            if reading:
+                if (span is None or span["task"] != sd.id_task
+                        or processed < span["processed_end"]):
+                    span = {"task": sd.id_task, "start": now,
+                            "processed_start": processed, "processed_end": processed}
+                    self._reading_spans[idx] = span
+                span["processed_end"] = processed
+            elif span is not None:
+                self._reading_spans.pop(idx, None)
+                span["processed_end"] = max(span["processed_end"], processed)
+                processed_total = span["processed_end"] - span["processed_start"]
+                reading_time = now - span["start"]
+                if processed_total > 0 and reading_time > 0:
+                    self._turn_prompt_speed[idx] = processed_total / reading_time
+            if request_ended:
+                self._last_turn_prompt_speed = self._turn_prompt_speed.pop(
+                    idx, self._last_turn_prompt_speed)
+                self._reading_spans.pop(idx, None)
+
             started = None
             if sd.is_processing and (prev is None or sd.id_task != prev["id_task"]):
                 started = now
@@ -1252,7 +1291,7 @@ def _split_content(content: Layout) -> None:
     )
     content["left"].split(
         Layout(name="metrics"),
-        Layout(name="performance", size=5),
+        Layout(name="performance", size=6),
     )
     content["right"].split(
         Layout(name="activity"),
@@ -1416,8 +1455,30 @@ def make_performance_panel(snapshot: MetricSnapshot,
         return t
 
     # Use the collector's smoothed speed values (which now aggregate correctly)
-    prefill_text = _speed_text(snapshot.prefill_speed, "bold magenta", "dim magenta")
-    infer_text   = _speed_text(snapshot.inference_speed, "bold green", "dim green")
+    prefill_value = snapshot.prefill_speed
+    infer_value   = snapshot.inference_speed
+
+    # When idle (nothing showing a live 0.0), fall back to last-turn average.
+    slots = snapshot.slots or []
+    prompt_active = any(s.is_processing and s.n_decoded == 0 for s in slots)
+    inference_active = any(s.is_processing and s.n_decoded > 0 for s in slots)
+
+    prefill_label = None
+    if not prompt_active and prefill_value <= 0.0:
+        last_turn = collector.get_last_turn_prompt_speed() if collector else 0.0
+        if last_turn > 0.0:
+            prefill_value = last_turn
+            prefill_label = "last turn"
+
+    infer_label = None
+    if not inference_active and infer_value <= 0.0:
+        history = collector.get_request_history() if collector else []
+        if history and history[0].get("tok_s") is not None:
+            infer_value = history[0]["tok_s"]
+            infer_label = "last turn"
+
+    prefill_text = _speed_text(prefill_value, "bold magenta", "dim magenta")
+    infer_text   = _speed_text(infer_value, "bold green", "dim green")
 
     # 3-column grid: label | divider | value — mirrors Metrics panel width.
     perf_table = Table.grid(expand=True)
@@ -1427,10 +1488,13 @@ def make_performance_panel(snapshot: MetricSnapshot,
 
     # Top row: labels with vertical divider
     perf_table.add_row("PROMPT SPEED:", " ", "GENERATION SPEED:")
-    # Bottom row: values
+    # Value row
     perf_table.add_row(prefill_text, " ", infer_text)
-    # Spacer rows to reach 5 total
-    perf_table.add_row("", " ", "")
+    # "last turn" label row below values (blank when active / no history)
+    perf_table.add_row(
+        Text(prefill_label, style="dim") if prefill_label else "", " ",
+        Text(infer_label, style="dim") if infer_label else "")
+    # Spacer row
     perf_table.add_row("", " ", "")
 
     return Panel(perf_table, title="[bold]Performance[/bold]", border_style="green", padding=(0, 0))
