@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.13.0] - 2026-12-03
+
+### Added
+
+- **'q' key to quit:** Press `q` (or `Q`) to exit YALD gracefully, alongside `Ctrl+C` and `SIGTERM`; works on Windows (msvcrt) and POSIX (termios cbreak mode)
+- **Duration column in Requests table:** The Activity panel's Requests table now shows each finished request's duration in seconds with one decimal place (e.g., `42.2 s`), replacing the cache hit rate column
+
+### Changed
+
+- **Requests table column layout:** Columns are now `Time`, `Status`, `Prompt`, `Reused`, `Output`, `Tok/s`, `Duration` (was `Time`, `Status`, `Prompt`, `Reused`, `Output`, `Tok/s`, `Hit`)
+- **Layout key rename:** Internal layout key for the slots panel remains `activity` (consistent with v1.12.0); test updated to reflect this
+
 ## [1.12.1] - 2026-12-02
 
 ### Added

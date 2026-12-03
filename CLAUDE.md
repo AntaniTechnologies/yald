@@ -120,7 +120,7 @@ yald  # or: python yald.py
 - `_state_log` tracks last 10 state transitions
 
 ### Signal Handling
-Graceful shutdown on `Ctrl+C` (SIGINT) and SIGTERM.
+Graceful shutdown on `Ctrl+C` (SIGINT), SIGTERM, or the q key.
 
 ### Common Fixes / Gotchas (from commit history)
 - **v1.5.6:** Fixed KV cache stale values when slot goes Idle (only update high-watermark when `is_processing=True`)

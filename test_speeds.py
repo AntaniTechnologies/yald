@@ -745,7 +745,7 @@ class TestProgressPanel(unittest.TestCase):
         self.assertTrue(app.layout["progress"].visible)
         self.assertEqual({c.name for c in app.layout["content"].children}, {"left", "right"})
         self.assertIsNotNone(app.layout.get("metrics"))
-        self.assertIsNotNone(app.layout.get("slots"))
+        self.assertIsNotNone(app.layout.get("activity"))
 
 
 if __name__ == "__main__":

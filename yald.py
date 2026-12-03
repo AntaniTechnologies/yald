@@ -1,5 +1,5 @@
 """
-YALD - Yet Another Llama Dashboard (v1.12.1)
+YALD - Yet Another Llama Dashboard (v1.13.0)
 
 A real-time terminal UI for monitoring llama-server instances.
 
@@ -29,6 +29,8 @@ import math
 import os
 import signal
 import statistics
+import sys
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -1203,6 +1205,7 @@ class MetricsCollector:
                     "prompt_tokens": prev["n_prompt"],
                     "output_tokens": output,
                     "cached_tokens": prev["n_cache"],
+                    "duration": duration,
                     "tok_s": tok_s,
                 })
                 if len(self._request_history) > 25:
@@ -1620,28 +1623,29 @@ def make_activity_panel(connected: bool, slots: list[SlotData], term_height: int
     rows = min(len(history), 12)
 
     table = Table.grid(expand=True)
-    table.add_column(style="cyan", width=8, justify="left")
-    table.add_column(style="bold white", width=7, justify="left")
-    table.add_column(width=9, justify="right")
-    table.add_column(width=9, justify="right")
-    table.add_column(width=9, justify="right")
-    table.add_column(width=8, justify="right")
-    table.add_column(width=8, justify="right")
+    table.add_column(style="cyan", width=14, justify="left")
+    table.add_column(style="bold white", width=10, justify="left")
+    table.add_column(ratio=15, justify="right")
+    table.add_column(ratio=15, justify="right")
+    table.add_column(ratio=15, justify="right")
+    table.add_column(ratio=13, justify="right")
+    table.add_column(width=14, justify="right")
 
-    table.add_row("Time", "Status", "Prompt", "Reused", "Output", "Tok/s", "Hit")
+    table.add_row("Time", "Status", "Prompt", "Reused", "Output", "Tok/s", "Duration")
     for r in history[:rows]:
         t = datetime.fromtimestamp(r["time"]).strftime("%H:%M:%S") if r.get("time") else "—"
         prompt = r.get("prompt_tokens")
         output = r.get("output_tokens")
         cached = r.get("cached_tokens")
         tok_s = r.get("tok_s")
-        hit = f"{cached / prompt * 100:.0f}%" if (prompt and cached is not None) else "—"
+        duration = r.get("duration")
+        dur = f"{duration:.1f} s" if duration is not None else "—"
         table.add_row(t, "Done",
                       f"{prompt:,}" if prompt is not None else "—",
                       f"{cached:,}" if cached is not None else "—",
                       f"{output:,}" if output is not None else "—",
                       f"{tok_s:.1f}" if tok_s is not None else "—",
-                      hit)
+                      dur)
     if kept == 0:
         table.add_row("—", "no requests yet", "—", "—", "—", "—", "—")
 
@@ -1784,6 +1788,47 @@ class YALDApplication:
     def _handle_signal(self, signum, frame) -> None:
         self._running = False
 
+    def _start_key_listener(self) -> None:
+        """Quit YALD when 'q' is pressed (no-op when stdin is not a TTY).
+
+        Runs in a daemon thread so it never blocks the render loop; Ctrl+C
+        and SIGTERM keep working as before. POSIX uses cbreak mode (keeps
+        ISIG, so Ctrl+C still interrupts); Windows polls msvcrt for 'q'/'Q'.
+        """
+        if not sys.stdin.isatty():
+            return
+
+        def _listen() -> None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    while self._running:
+                        if msvcrt.kbhit():
+                            ch = msvcrt.getch()
+                            if ch in (b"q", b"Q"):
+                                self._running = False
+                                return
+                        time.sleep(0.05)
+                else:
+                    import termios
+                    import tty
+                    fd = sys.stdin.fileno()
+                    old = termios.tcgetattr(fd)
+                    try:
+                        tty.setcbreak(fd)
+                        while self._running:
+                            ch = sys.stdin.read(1)
+                            if ch and ch.lower() == "q":
+                                self._running = False
+                                return
+                    finally:
+                        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            except Exception:
+                # Listener is best-effort; Ctrl+C / SIGTERM still quit.
+                pass
+
+        threading.Thread(target=_listen, daemon=True).start()
+
     def _update_layout(self) -> None:
         connected = self.collector.is_connected()
         loading   = self.collector.is_loading()
@@ -1844,6 +1889,7 @@ class YALDApplication:
             self._debug_fp = open(self._debug_path, "w", buffering=1)  # line-buffered
             print(f"[YALD] Debug log: {self._debug_path}")
 
+        self._start_key_listener()
         await self.collector.start()
         try:
             with Live(
