@@ -29,8 +29,8 @@ The dashboard is split into a few panels:
 
 - **Header** -- connection status, current time
 - **Metrics** -- state (IDLE / READING / INFERENCE), context usage bar, token counts, concurrency info
-- **Performance** -- prompt speed and generation speed side by side
-- **Slots** -- 2x2 grid of per-slot state with generation, prompt, and KV cache progress
+- **Performance** -- prompt speed and generation speed side by side; when either is idle it shows the last completed turn's average with a `last turn` label
+- **Activity** -- 2x2 grid of per-slot state with generation, prompt, and cache progress bars (cached prefix in orange, freshly processed in magenta), plus a Requests table of the last finished requests
 - **Footer** -- last few state transitions in an activity log
 
 ## Dependencies

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.13.2] - 2026-12-15
+
+### Fixed
+
+- **PROMPT SPEED reset to zero between polls:** The last non-zero prefill speed is now held across polls when llama.cpp reports no fresh value, but only while a slot is actively reading — idle/inference snapshots still show `0.0` so the last-turn fallback in the Performance panel works as intended.
+- **Carried-forward value cleared on task reset and sustained idleness:** A new task or an idle stretch no longer shows a stale speed from a previous turn.
+
+### Tests
+
+- **`TestCarriedForwardPrefillSpeed` suite:** New tests in `test_speeds.py` covering hold-previous-value during reading, no stale value during idle, and no stale value during inference.
+
 ## [1.13.1] - 2026-12-03
 
 ### Added

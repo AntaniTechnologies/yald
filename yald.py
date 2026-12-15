@@ -264,6 +264,9 @@ class MetricsCollector:
         # Consecutive idle polls; buffers are cleared only after a sustained
         # idle period so transient gaps between requests don't reset smoothing.
         self._idle_ticks: int = 0
+        # Last non-zero prefill speed carried across polls when llama.cpp
+        # reports no fresh value; updated only when a new value arrives.
+        self._last_prefill_speed: float = 0.0
 
         # Local request history (lost on close): last 25 finished requests.
         self._request_history: list[dict] = []
@@ -1004,6 +1007,9 @@ class MetricsCollector:
                 self._inference_ema = 0.0
                 self._slot_baselines.clear()
                 self._prefill_task_starts.clear()
+                self._last_prefill_speed = 0.0
+            if current.prefill_speed > 0.0:
+                self._last_prefill_speed = current.prefill_speed
             return
 
         self._idle_ticks = 0
@@ -1045,6 +1051,7 @@ class MetricsCollector:
                 else:
                     self._prefill_task_starts.pop(i, None)
                 if reset or new_task:
+                    self._last_prefill_speed = 0.0
                     if seen[1] > 0:
                         self._inference_samples.clear()
                         self._inference_ema = 0.0
@@ -1121,6 +1128,11 @@ class MetricsCollector:
                 slot_data.cache_eta_seconds = slot_data.cache_remaining_tokens / slot_speed
             else:
                 slot_data.cache_eta_seconds = 0.0
+
+        if current.prefill_speed > 0.0:
+            self._last_prefill_speed = current.prefill_speed
+        elif prefill_active:
+            current.prefill_speed = self._last_prefill_speed
 
         # Update global snapshot cache progress from first slot (for any global rendering)
         if current.slots:

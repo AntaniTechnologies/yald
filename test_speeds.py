@@ -11,6 +11,7 @@ from yald import (
     MetricsCollector,
     SlotData,
     make_metrics_panel,
+    make_performance_panel,
 )
 
 
@@ -746,6 +747,86 @@ class TestProgressPanel(unittest.TestCase):
         self.assertEqual({c.name for c in app.layout["content"].children}, {"left", "right"})
         self.assertIsNotNone(app.layout.get("metrics"))
         self.assertIsNotNone(app.layout.get("activity"))
+
+
+class TestCarriedForwardPrefillSpeed(unittest.TestCase):
+    def setUp(self):
+        self.c = MetricsCollector()
+
+    def test_hold_previous_value_while_reading_without_report(self):
+        """A reading poll with no fresh value holds the last reported speed."""
+        s1 = make_snapshot(1000.0, [make_slot(processed=300, task_id=1)], prefill=True)
+        s1.prefill_speed = 500.0
+        feed(self.c, s1)
+        self.assertEqual(s1.prefill_speed, 500.0)
+
+        s2 = make_snapshot(1000.5, [make_slot(processed=300, task_id=1)], prefill=True)
+        feed(self.c, s2)
+        self.assertEqual(s2.prefill_speed, 500.0)
+
+    def test_no_stale_value_during_idle(self):
+        """An idle snapshot must not show a stale carried-forward speed."""
+        s1 = make_snapshot(1000.0, [make_slot(processed=300, task_id=1)], prefill=True)
+        s1.prefill_speed = 500.0
+        feed(self.c, s1)
+
+        s2 = make_snapshot(1000.5, [], prefill=False)
+        feed(self.c, s2)
+        self.assertEqual(s2.prefill_speed, 0.0)
+
+    def test_no_stale_value_during_inference(self):
+        """A decoding snapshot must not show a stale carried-forward speed."""
+        s1 = make_snapshot(1000.0, [make_slot(processed=300, task_id=1)], prefill=True)
+        s1.prefill_speed = 500.0
+        feed(self.c, s1)
+
+        s2 = make_snapshot(1000.5, [make_slot(processed=300, decoded=5, task_id=1)], inference=True)
+        feed(self.c, s2)
+        self.assertEqual(s2.prefill_speed, 0.0)
+
+
+class TestLastTurnPerformance(unittest.TestCase):
+    def _slot(self, task=1, processed=0, decoded=0, prompt=100, processing=True) -> SlotData:
+        sd = SlotData()
+        sd.id_task = task
+        sd.is_processing = processing
+        sd.n_prompt_tokens = prompt
+        sd.n_prompt_tokens_processed = processed
+        sd.n_decoded = decoded
+        return sd
+
+    def test_prompt_speed_last_turn_average_and_idle_label(self):
+        c = MetricsCollector()
+        seq = [
+            (0.0, self._slot(processed=0, decoded=0)),
+            (1.0, self._slot(processed=50, decoded=0)),
+            (2.0, self._slot(processed=100, decoded=0)),
+            (3.0, self._slot(processed=100, decoded=1)),    # reading done
+            (4.0, self._slot(processed=100, decoded=10)),
+            (5.0, self._slot(processed=100, decoded=10, processing=False)),
+        ]
+        for t, sd in seq:
+            c._update_request_history([sd], t)
+
+        # 100 processed tokens / 3.0 s reading = 33.3 tok/s average
+        self.assertAlmostEqual(c.get_last_turn_prompt_speed(), 100.0 / 3.0, delta=0.1)
+
+        snap = MetricSnapshot(timestamp=6.0)  # idle
+        console = Console(record=True, width=80)
+        console.print(make_performance_panel(snap, c))
+        out = console.export_text()
+        self.assertIn("33.3 tok/s", out)          # prompt last-turn value
+        self.assertIn("last turn", out)           # label below value
+        # generation last-turn = Tok/s column of Requests table (10 out / 5.0 s)
+        self.assertIn("2.0 tok/s", out)
+
+    def test_no_previous_turn_keeps_zero_no_label(self):
+        snap = MetricSnapshot(timestamp=1.0)
+        console = Console(record=True, width=80)
+        console.print(make_performance_panel(snap, MetricsCollector()))
+        out = console.export_text()
+        self.assertIn("0.0 tok/s", out)
+        self.assertNotIn("last turn", out)
 
 
 if __name__ == "__main__":
